@@ -12,7 +12,7 @@ namespace Znake
         Sprint, SprintDuration, SprintCost, SprintFrequency, VisitorArrival,
         Learning, LearningOffset, SelfFeeding, ManeuverCost, StressSmoothing,
         BirthColorFeed, BirthColorGradient, VisionRadius, LengthComfort, FruitInheritance, SquareRecovery,
-        FruitSurge, MissedMoveStress, StressJerk, Count
+        FruitSurge, MissedMoveStress, StressJerk, MovementDrive, TailGrowthWindow, TailGrowthCost, Count
     }
 
     [DataContract]
@@ -46,6 +46,9 @@ namespace Znake
             if (firstMissing <= (int)Gene.FruitSurge) this[Gene.FruitSurge] = 55;
             if (firstMissing <= (int)Gene.MissedMoveStress) this[Gene.MissedMoveStress] = 0.20;
             if (firstMissing <= (int)Gene.StressJerk) this[Gene.StressJerk] = 0.015;
+            if (firstMissing <= (int)Gene.MovementDrive) this[Gene.MovementDrive] = 0.25;
+            if (firstMissing <= (int)Gene.TailGrowthWindow) this[Gene.TailGrowthWindow] = 0.10;
+            if (firstMissing <= (int)Gene.TailGrowthCost) this[Gene.TailGrowthCost] = this[Gene.TailRelief];
         }
 
         public double this[Gene gene]
@@ -75,6 +78,8 @@ namespace Znake
                         throw new ArgumentOutOfRangeException("overrides", "Invalid gene value for " + entry.Key);
                     genes[entry.Key] = entry.Value;
                 }
+                if (!overrides.ContainsKey(Gene.TailGrowthCost))
+                    genes[Gene.TailGrowthCost] = genes[Gene.TailRelief];
             }
             return genes;
         }

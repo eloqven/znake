@@ -37,6 +37,8 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public uint ShowSeed;
         [DataMember(EmitDefaultValue = false)] public double ShowSeconds;
         [DataMember(EmitDefaultValue = false)] public bool ShowNoRespawn;
+        [DataMember(EmitDefaultValue = false)] public bool ShowUntilExtinction;
+        [DataMember(EmitDefaultValue = false)] public long ShowLogOffset = 0;
 
         private ColorGrid previousDesktop;
         private DateTimeOffset? eggClock;
@@ -175,10 +177,11 @@ namespace Znake
         private void CheckShowComplete()
         {
             if (!ShowActive) return;
-            if (ShowMoves >= ShowGoal || (ShowNoRespawn && Snakes.Count == 0)) ShowComplete = true;
+            if ((ShowNoRespawn && Snakes.Count == 0) || (!ShowUntilExtinction && ShowMoves >= ShowGoal))
+                ShowComplete = true;
         }
 
-        internal void StartShow(int cast, bool noRespawn = false, bool randomSpawn = false)
+        internal void StartShow(int cast, bool noRespawn = false, bool randomSpawn = false, bool untilExtinction = false)
         {
             if (WidgetSquare == 0)
                 throw new InvalidOperationException("The endurance show needs the widget habitat.");
@@ -191,7 +194,8 @@ namespace Znake
 
             ShowActive = true;
             ShowComplete = false;
-            ShowNoRespawn = noRespawn;
+            ShowUntilExtinction = untilExtinction;
+            ShowNoRespawn = noRespawn || untilExtinction;
             ShowMoves = 0;
             ShowCastSize = cast;
             ShowGoal = ShowTarget;
@@ -200,6 +204,7 @@ namespace Znake
             if (Int64.TryParse(Environment.GetEnvironmentVariable("ZNAKE_SHOW_TARGET"), out goal) && goal > 0)
                 ShowGoal = goal;
 #endif
+            if (untilExtinction) ShowGoal = 0;
             var random = new SaverRandom(RandomState);
             if (randomSpawn)
             {
@@ -485,7 +490,7 @@ namespace Znake
         {
             if (!Ecology.Eat(this, snake, point, night) || WidgetSquare == 0 ||
                 snake.LastFruitWasAnti || random.Next() >= 0.001) return;
-            snake.Genes[Gene.SelfFeeding] = Numbers.Finite(snake.Genes[Gene.SelfFeeding] + random.Between(-0.001, 0.001));
+            snake.Genes[Gene.SelfFeeding] = Numbers.Finite(snake.Genes[Gene.SelfFeeding] + random.Between(-0.0002, 0.0002));
         }
 
         internal void SampleField(ColorGrid desktop, double night)
@@ -695,6 +700,7 @@ namespace Znake
 
         internal void TryVisitor(SaverRandom random, double night, double seconds)
         {
+            if (ShowUntilExtinction) return;
             Snake resident = Snakes.Find(snake => snake.IsResident);
             if (resident != null && random.Next() < 1 - Math.Exp(-seconds * VisitorRate(resident, night)))
                 AddVisitor(random);

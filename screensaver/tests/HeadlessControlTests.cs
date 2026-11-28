@@ -19,6 +19,67 @@ namespace Znake.Tests
             PacedRunAndResumeMatchGameTime();
             ResumeRejectsInvalidManualCheckpointEdit();
             ZeroResidentNoRespawnShowCheckpointsCleanly();
+            ExtinctionStillHatchesAndIgnoresMoveTargets();
+            ExtinctionRunResumesFromItsReplayOffset();
+        }
+
+        private static void ExtinctionStillHatchesAndIgnoresMoveTargets()
+        {
+            var world = new World(8, 8, 26, null, 8);
+            world.StartShow(1, randomSpawn: true, untilExtinction: true);
+            Snake resident = world.Snakes[0];
+            resident.Genes[Gene.VisitorArrival] = 10000;
+            world.ShowMoves = World.ShowTarget;
+            DateTimeOffset clock = new DateTimeOffset(2026, 11, 28, 0, 0, 0, TimeSpan.Zero);
+            world.Eggs = new Dictionary<long, Egg> { { world.NewId(), new Egg
+            {
+                Parent = SpeciesTemplate.FromSnake(resident), Position = new Cell(0, 0), DueUtcTicks = clock.UtcTicks
+            } } };
+            world.Step(ColorGrid.Uniform(8, 8, resident.Skin), 0, clock);
+            TestRunner.Check(!world.ShowComplete && world.Snakes.Count == 2 && world.Eggs.Count == 0,
+                "Extinction mode continues past the move target and permits only the normal hatch");
+        }
+
+        private static void ExtinctionRunResumesFromItsReplayOffset()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "Znake-extinction-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(folder);
+                string bg = Path.Combine(folder, "bg.png");
+                WriteSolidPng(bg, 8, 8, Color.Magenta);
+                string stopFile = Path.Combine(folder, "stop.flag");
+                File.WriteAllText(stopFile, "stop");
+                int startExit = Znake.Headless.Program.Run(new[]
+                {
+                    "--folder", folder, "--background", bg, "--cast", "1", "--until-extinction",
+                    "--seconds", "0.08", "--stop-file", stopFile, "--no-replay"
+                });
+                string progressPath = Path.Combine(folder, "progress.json");
+                var stopped = JsonFiles.Read<Znake.Headless.ProgressRecord>(progressPath, false);
+                TestRunner.Check(startExit == 0 && stopped.Status == "stopped" && stopped.UntilExtinction &&
+                    stopped.TotalSteps == 0 && stopped.Population == 1 && stopped.Square == 8 && stopped.Spawn == "random",
+                    "Stopping preserves the extinction mode, cast and unlimited duration");
+
+                string logPath = Path.Combine(folder, "show.log.jsonl");
+                File.AppendAllText(logPath, File.ReadLines(logPath).Last() + Environment.NewLine + "{\"type\":");
+                int resumedExit = Znake.Headless.Program.Run(new[] { "--folder", folder, "--resume", "--no-replay" });
+                var extinct = JsonFiles.Read<Znake.Headless.ProgressRecord>(progressPath, false);
+                TestRunner.Check(resumedExit == 0 && extinct.Status == "extinct" && extinct.UntilExtinction &&
+                    extinct.Population == 0 && extinct.Steps > 1 && extinct.GameClockStart == stopped.GameClockStart,
+                    "Resume keeps the game clock and runs past the ignored time limit until the last death");
+                string[] lines = File.ReadAllLines(logPath);
+                TestRunner.Check(lines.LongLength == extinct.Steps + 2 && lines[0].Contains("\"untilExtinction\":true") &&
+                    lines[1].Contains("\"population\":1") && lines.Last().Contains("\"type\":\"complete\"") &&
+                    lines.Last().Contains("\"population\":0"), "Replay contains the opening, each step once, and zero survivors");
+                int terminalExit = Znake.Headless.Program.Run(new[] { "--folder", folder, "--resume", "--no-replay" });
+                TestRunner.Check(terminalExit == 0 && File.ReadAllLines(logPath).SequenceEqual(lines),
+                    "Resuming an extinct checkpoint leaves the final tick and replay intact");
+            }
+            finally
+            {
+                if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            }
         }
 
         private static void RandomSpawnPlacesAllSnakesInsideArenaWithNoEntering()

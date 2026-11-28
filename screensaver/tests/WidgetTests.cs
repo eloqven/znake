@@ -368,26 +368,39 @@ namespace Znake.Tests
             snake.Genes[Gene.NightBoost] = 0;
             snake.Genes[Gene.FruitSurge] = 55;
             snake.Genes[Gene.VisionRadius] = 5;
+            snake.Genes[Gene.FruitInheritance] = 0;
             snake.Stress = 0.7;
             snake.AgentToken = "controlled";
             var vine = new Vine(world.NewId(), snake.Genes.Copy(), snake.Skin);
             world.Vines.Add(vine);
             world.Fruits.Add(new Fruit(world.NewId(), vine, snake.Body[0], 10));
             Ecology.Eat(world, snake, snake.Body[0], 0);
-            TestRunner.Check(snake.Stress == 0 && snake.Energy == 1 && snake.FruitPower == 2 &&
-                snake.EffectiveGene(Gene.VisionRadius, 0) == 10, "A berry immediately feeds, calms and buffs the eater");
+            TestRunner.Near(snake.Stress, 0.7 - 0.08 * snake.Capacity(0), 1e-9, "A berry removes eight percent of capacity");
+            TestRunner.Near(snake.Energy, 0.15, 1e-9, "A berry gives 0.15 energy");
+            TestRunner.Near(snake.FruitPower, 1.04, 1e-9, "A berry adds four percent power");
+            TestRunner.Near(snake.EffectiveGene(Gene.VisionRadius, 0), 5.2, 1e-9, "A berry adds four percent vision");
             snake.Moves = 3;
             world.Fruits.Add(new Fruit(world.NewId(), vine, snake.Body[0], 10));
             Ecology.Eat(world, snake, snake.Body[0], 0);
-            TestRunner.Check(snake.FruitVisionUntil[0] == 55 && snake.FruitVisionUntil[1] == 58 &&
-                snake.EffectiveGene(Gene.VisionRadius, 0) == 20 && snake.FruitPower == 4,
-                "Each berry adds its own fifty-five-move power and vision timer");
-            snake.Moves = 54;
+            TestRunner.Check(snake.FruitVisionUntil[0] == 14 && snake.FruitVisionUntil[1] == 17 &&
+                snake.FruitPowerUntil[0] == 14 && snake.FruitPowerUntil[1] == 17,
+                "Each berry adds its own quarter-length power and vision timer");
+            TestRunner.Near(snake.FruitPower, 1.08, 1e-9, "Two berries add eight percent power");
+            snake.Moves = 13;
             ColorGrid grid = ColorGrid.Uniform(20, 12, snake.Skin);
             world.Step(grid, 0);
             world.MoveAgent(snake, snake.Heading, false, 0);
-            TestRunner.Check(snake.FruitPower == 2 &&
-                snake.EffectiveGene(Gene.VisionRadius, 0) == 10, "The oldest berry expires first as the snake moves");
+            TestRunner.Near(snake.FruitPower, 1.04, 1e-9, "The oldest berry expires first as the snake moves");
+            for (int index = 0; index < 8; index++) snake.ApplyFruitTimer(0, false);
+            TestRunner.Near(snake.FruitPower, 1.1, 1e-9, "Positive power stacks cap at 1.10");
+            TestRunner.Near(snake.EffectiveGene(Gene.VisionRadius, 0), 5.5, 1e-9, "Positive vision stacks cap at 1.10");
+            for (int index = 0; index < 15; index++) snake.ApplyFruitTimer(0, true);
+            TestRunner.Near(snake.FruitPower, 0.9, 1e-9, "Negative power stacks cap at 0.90");
+            TestRunner.Near(snake.EffectiveGene(Gene.VisionRadius, 0), 4.5, 1e-9, "Negative vision stacks cap at 0.90");
+            snake.Genes[Gene.FruitSurge] = 1;
+            snake.ApplyFruitTimer(0, true);
+            TestRunner.Check(snake.AntiVisionUntil[15] == snake.Moves + 2 && snake.AntiPowerUntil.Count == 15,
+                "A short timer still changes vision for two moves");
         }
 
         private static void TimeMultiplierChangesSimulationElapsed()
@@ -407,7 +420,7 @@ namespace Znake.Tests
             maker.Speed = 2;
             maker.Motion = 0.99;
             maker.Mood = Affect.Stressed;
-            maker.Stress = 0.8;
+            maker.Stress = 0.26 * maker.Capacity(0);
             maker.MutatedChannels = ColorChannels.All;
             maker.Genes[Gene.Speed] = 0.6;
             maker.Genes[Gene.VisionRadius] = 5;
@@ -435,9 +448,10 @@ namespace Znake.Tests
                 world.FindVisibleFruit(eater.Body[0], 5, eater).Value.Equals(trap.Position),
                 "The maker avoids the tint that lures a snake of the complementary color");
             Ecology.Eat(world, eater, trap.Position, 0);
-            TestRunner.Check(eater.Energy == 1 && eater.Stress > 1 && eater.FruitPower == 0.5,
-                "An antifruit drains a meal's energy, raises stress and halves power");
-            TestRunner.Near(eater.Genes[Gene.Speed], 0.12, 1e-9, "The ingested donor allele has the opposite sign");
+            TestRunner.Near(eater.Energy, 1.85, 1e-9, "An antifruit drains 0.15 energy");
+            TestRunner.Near(eater.Stress, 0.1 + 0.08 * 1.6, 1e-9, "An antifruit adds eight percent of capacity");
+            TestRunner.Near(eater.FruitPower, 0.96, 1e-9, "An antifruit removes four percent power");
+            TestRunner.Near(eater.Genes[Gene.Speed], 0.264, 1e-9, "The mirrored donor allele has a fifth of the previous influence");
             eater.ApplyFruitTimer(0, false);
             TestRunner.Near(eater.FruitPower, 1, 0, "Equal positive and negative fruit stacks cancel");
         }
@@ -840,8 +854,8 @@ namespace Znake.Tests
 
         private static void FruitInheritanceUsesTheReceivingGeneAndPhase()
         {
-            TestRunner.Near(FruitLengthPreference(0.2, 0), 0.36, 1e-9, "A meal blends using the recipient's configured share");
-            TestRunner.Near(FruitLengthPreference(0.2, 1), 0.44, 1e-9, "Full phase strengthens fruit inheritance via Night Boost");
+            TestRunner.Near(FruitLengthPreference(0.2, 0), 0.232, 1e-9, "A meal blends a fifth of the recipient's configured share");
+            TestRunner.Near(FruitLengthPreference(0.2, 1), 0.248, 1e-9, "Full phase strengthens fruit inheritance via Night Boost");
             TestRunner.Near(FruitLengthPreference(0, 1), 0.2, 1e-9, "Zero inheritance leaves the recipient's preference intact");
         }
 

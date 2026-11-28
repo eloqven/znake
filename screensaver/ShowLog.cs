@@ -43,15 +43,31 @@ namespace Znake
         internal string LogPath { get { return Path.Combine(folder, "show.log.jsonl"); } }
 
         internal static ShowLog Open(string folder, double snapshotSeconds = DefaultSnapshotSeconds,
-            bool appendCompletion = false)
+            bool appendCompletion = false, long checkpointOffset = 0)
         {
             Directory.CreateDirectory(folder);
             string path = Path.Combine(folder, "show.log.jsonl");
             bool startedNew = !File.Exists(path) || new FileInfo(path).Length == 0;
             bool completeWritten = !appendCompletion && HasCompleteRecord(path);
-            var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-            var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
-            return new ShowLog(folder, writer, startedNew, completeWritten, snapshotSeconds);
+            var stream = new FileStream(path, checkpointOffset == 0 ? FileMode.Append : FileMode.Open,
+                FileAccess.Write, FileShare.Read);
+            try
+            {
+                if (checkpointOffset > 0)
+                {
+                    if (stream.Length < checkpointOffset)
+                        throw new InvalidDataException("The replay log is shorter than the saved checkpoint.");
+                    stream.SetLength(checkpointOffset);
+                    stream.Position = checkpointOffset;
+                }
+                var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+                return new ShowLog(folder, writer, startedNew, completeWritten, snapshotSeconds);
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
         }
 
         private static bool HasCompleteRecord(string path)
@@ -101,6 +117,7 @@ namespace Znake
                 Square = world.WidgetSquare,
                 Cast = world.ShowCastSize,
                 Target = world.ShowGoal,
+                UntilExtinction = world.ShowUntilExtinction,
                 RunSeconds = runSeconds,
                 TimeScale = settings.TimeScale ?? 1,
                 Genes = settings.Genes == null ? new Dictionary<string, double>() : new Dictionary<string, double>(settings.Genes),
@@ -123,7 +140,7 @@ namespace Znake
                 if (completeWritten) return;
                 completeWritten = true;
             }
-            else
+            else if (!world.ShowUntilExtinction)
             {
                 if (!force && world.ShowSeconds < nextSnapshot) return;
                 while (nextSnapshot <= world.ShowSeconds) nextSnapshot += snapshotSeconds;
@@ -177,6 +194,14 @@ namespace Znake
             Write(record);
         }
 
+        internal long CheckpointOffset()
+        {
+            writer.Flush();
+            var file = (FileStream)writer.BaseStream;
+            file.Flush(true);
+            return file.Position;
+        }
+
         private static ShowLogMark Mark(Cell point, Rgb tone)
         {
             return new ShowLogMark
@@ -224,6 +249,7 @@ namespace Znake
         [DataMember(Name = "square")] public int Square;
         [DataMember(Name = "cast")] public int Cast;
         [DataMember(Name = "target")] public long Target;
+        [DataMember(Name = "untilExtinction", EmitDefaultValue = false)] public bool UntilExtinction;
         [DataMember(Name = "runSeconds", EmitDefaultValue = false)] public double RunSeconds;
         [DataMember(Name = "timeScale")] public double TimeScale;
         [DataMember(Name = "genes")] public Dictionary<string, double> Genes;

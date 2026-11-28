@@ -34,7 +34,7 @@ namespace Znake.Tests
             double energy = eater.Energy;
             Ecology.Eat(world, eater, first.Position);
             Ecology.Eat(world, eater, first.Position);
-            TestRunner.Near(eater.Energy, energy + 1, 1e-9, "Fruit gives energy once");
+            TestRunner.Near(eater.Energy, energy + 0.15, 1e-9, "Fruit gives the smaller energy dose once");
             TestRunner.Check(eater.Genes[Gene.ColorDrift] > 0 && world.Fruits.Count == 0, "Fruit transfers donor traits");
 
             vine.NextFruitIn = 100;
@@ -86,16 +86,16 @@ namespace Znake.Tests
             visitorWorld.Step(ColorGrid.Uniform(12, 9, green), 0);
             TestRunner.Check(!visitorWorld.Snakes.Contains(visitor), "A wholly departed visitor leaves permanently");
             FruitRetryCadence();
-            DonorTraitReachesFruit(Gene.Imprint, 33, 0.02, 0.17);
-            DonorTraitReachesFruit(Gene.VisitorArrival, 20, 0.02, 0.17);
-            DonorTraitReachesFruit(Gene.VisitorArrival, 7, 0.17, 0.02);
+            DonorTraitReachesFruit(Gene.Imprint, 9, 0.02, 0.17);
+            DonorTraitReachesFruit(Gene.VisitorArrival, 5, 0.02, 0.17);
+            DonorTraitReachesFruit(Gene.VisitorArrival, 20, 0.17, 0.02);
             RareBirthAllelesUseWeightedSurvival();
         }
 
         private static void RareBirthAllelesUseWeightedSurvival()
         {
             Rgb skin = Rgb.StartingGreen;
-            var receiver = Genome.Roll(new SaverRandom(18), null);
+            var receiver = Genome.Roll(new SaverRandom(36), null);
             receiver[Gene.Length3] = 0.08;
             receiver[Gene.Length5] = 0.22;
             receiver[Gene.Length8] = 0.025;

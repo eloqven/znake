@@ -71,6 +71,7 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public double? SplitHeadOpacity;
         [DataMember(EmitDefaultValue = false)] public double? SplitTailOpacity;
         [DataMember(EmitDefaultValue = false)] public double? IdleColorSeconds;
+        [DataMember(EmitDefaultValue = false)] public double? TailGrowthWait;
         [DataMember(EmitDefaultValue = false)] public long ConsecutiveMissedMoves;
         [DataMember(EmitDefaultValue = false)] public double HighStressSeconds;
         [DataMember(EmitDefaultValue = false)] public double RecentStressSpike;
@@ -121,8 +122,7 @@ namespace Znake
         {
             usedGenes |= 1UL << (int)gene;
             double value = EffectiveGene(gene, night);
-            if (gene > Gene.Length13 && gene != Gene.LearningOffset &&
-                gene != Gene.NightBoost && gene != Gene.VisionRadius && gene != Gene.FruitSurge)
+            if (HasNightBoost(gene))
             {
                 usedGenes |= 1UL << (int)Gene.NightBoost;
                 if (night > 0 && value > 0 && Genes[Gene.NightBoost] > 0)
@@ -138,10 +138,14 @@ namespace Znake
                 double radius = Math.Max(0, Genes[gene]);
                 return radius == 0 ? 0 : Math.Min(100, radius * FruitMultiplier(FruitVisionUntil, AntiVisionUntil));
             }
-            if (gene <= Gene.Length13 || gene == Gene.LearningOffset ||
-                gene == Gene.NightBoost || gene == Gene.FruitSurge)
-                return Genes[gene];
-            return Genes.Express(gene, Learned[(int)gene], night);
+            return HasNightBoost(gene) ? Genes.Express(gene, Learned[(int)gene], night) : Genes[gene];
+        }
+
+        private static bool HasNightBoost(Gene gene)
+        {
+            return gene > Gene.Length13 && gene != Gene.LearningOffset && gene != Gene.NightBoost &&
+                gene != Gene.VisionRadius && gene != Gene.FruitSurge && gene != Gene.MovementDrive &&
+                gene != Gene.TailGrowthWindow;
         }
 
         internal void ActivateGene(Gene gene) { activeGenes |= 1UL << (int)gene; }
@@ -191,8 +195,22 @@ namespace Znake
         {
             DropTail();
             SaturatedFor = 0;
-            double relief = (0.017 + 0.24 * Express(Gene.TailRelief, night)) * (1 + 0.25 * Assimilation);
-            Stress = Math.Max(0, Stress - relief);
+            Stress = Math.Max(0, Stress - TailStress(Gene.TailRelief, night));
+        }
+
+        private double TailStress(Gene gene, double night)
+        {
+            return (0.017 + 0.24 * Express(gene, night)) * (1 + 0.25 * Assimilation);
+        }
+
+        private bool CalmForTailGrowth(double night, double capacity)
+        {
+            return Stress <= capacity * Numbers.Unit(Express(Gene.TailGrowthWindow, night));
+        }
+
+        private void CheckTailGrowthBand(double night, double capacity)
+        {
+            if (TailGrowthWait.HasValue && !CalmForTailGrowth(night, capacity)) TailGrowthWait = null;
         }
 
         public double ImprintWeight(double night) { return Numbers.Unit(0.015 + 0.027 * Express(Gene.Imprint, night)); }
@@ -205,21 +223,21 @@ namespace Znake
         private static double FruitMultiplier(List<long> positive, List<long> negative)
         {
             int stacks = (positive == null ? 0 : positive.Count) - (negative == null ? 0 : negative.Count);
-            return Math.Pow(2, Math.Max(-1022, Math.Min(1023, stacks)));
+            return Math.Max(0.90, Math.Min(1.10, 1 + 0.04 * stacks));
         }
 
         internal void ApplyFruitTimer(double night, bool mirrored)
         {
-            int moves = (int)Math.Max(0, Math.Min(Int32.MaxValue, Math.Round(Express(Gene.FruitSurge, night))));
+            int moves = (int)Math.Max(0, Math.Min(Int32.MaxValue, Math.Round(0.25 * Express(Gene.FruitSurge, night))));
             if (mirrored)
             {
                 if (moves > 0) AddTimer(ref AntiPowerUntil, Moves + moves);
-                AddTimer(ref AntiVisionUntil, Moves + Math.Max(8, moves));
+                AddTimer(ref AntiVisionUntil, Moves + Math.Max(2, moves));
             }
             else
             {
                 if (moves > 0) AddTimer(ref FruitPowerUntil, Moves + moves);
-                AddTimer(ref FruitVisionUntil, Moves + Math.Max(8, moves));
+                AddTimer(ref FruitVisionUntil, Moves + Math.Max(2, moves));
             }
             if (moves > 0) ActivateGene(Gene.FruitSurge);
         }
@@ -232,7 +250,7 @@ namespace Znake
 
         internal void AbsorbFruit(Genome donor, double night, bool mirrored = false)
         {
-            double share = Numbers.Unit(Express(Gene.FruitInheritance, night));
+            double share = 0.20 * Numbers.Unit(Express(Gene.FruitInheritance, night));
             if (share == 0)
             {
                 InhibitGene(Gene.FruitInheritance);
@@ -273,7 +291,16 @@ namespace Znake
             ManualSteering manual = null)
         {
             usedGenes = activeGenes = inhibitedGenes = 0;
-            double previousRatio = Numbers.Unit(Stress / Capacity(night));
+            bool paused = manual != null && manual.Paused;
+            double startingCapacity = Capacity(night);
+            double previousRatio = Numbers.Unit(Stress / startingCapacity);
+            if (!CalmForTailGrowth(night, startingCapacity))
+                TailGrowthWait = null;
+            else if (!paused)
+            {
+                double wait = TailGrowthWait ?? TailDwell(night) * random.Between(0.75, 1.25);
+                TailGrowthWait = Math.Max(0, wait - seconds);
+            }
             if (manual == null && SprintRemaining <= 0 && random.Next() < 1 - Math.Exp(-seconds *
                 SprintRate(night) * (1 - previousRatio)))
                 SprintRemaining = SprintDuration(night);
@@ -283,7 +310,6 @@ namespace Znake
             SprintRemaining -= sprintTime;
             MovementExposure exposure = MoveAndSample(field, night, seconds, sprintTime / seconds, previousRatio,
                 random, crossing, arrived, habitat, manual);
-            bool paused = manual != null && manual.Paused;
             if ((Entering || !IsResident) && !VisibleOn(field))
                 return;
             if (paused && !exposure.SampledColor && exposure.MissedStress == 0)
@@ -315,6 +341,7 @@ namespace Znake
             double calm = response.Feed * 0.52 * seconds;
             Stress = Math.Max(0, Math.Min(capacity, Stress + stressFromLight + stressFromSprint +
                 exposure.ManeuverCost + exposure.MissedStress + lengthLoad - calm));
+            CheckTailGrowthBand(night, capacity);
             if (stressFromLight > 0)
                 RememberStress(environment, night, seconds);
             if (exposure.SampledColor) ObserveColor(environment, night, seconds);
@@ -482,7 +509,9 @@ namespace Znake
             double acceleration = (0.58 + 2.5 * Express(Gene.Acceleration, night)) *
                 (1 + 0.06 * Body.Count + 0.88 * stressFraction) * FruitPower;
             Speed = Math.Min(50, Numbers.Approach(Speed, target, acceleration * seconds));
-            Motion += Speed * seconds;
+            double drive = manual == null ? 4 * Numbers.Unit(Express(Gene.MovementDrive, night)) : 0;
+            if (drive > Speed) ActivateGene(Gene.MovementDrive);
+            Motion += Math.Max(Speed, drive) * seconds;
             if (manual != null && manual.Boost && !paused)
             {
                 Cell destination = Body[0].Move(Cell.Directions[ManualHeading(manual)]);
@@ -503,7 +532,7 @@ namespace Znake
                 bool flickerWon = false;
                 bool jerkTurn = false;
                 int next = manual != null ? ManualHeading(manual) : choosing
-                    ? ChooseHeading(field, night, stressFraction, random, habitat, out flickerWon, out jerkTurn) : Heading;
+                    ? ChooseHeading(field, night, stressFraction, random, habitat, drive > 0, out flickerWon, out jerkTurn) : Heading;
                 if (next < 0)
                 {
                     missed++;
@@ -567,10 +596,20 @@ namespace Znake
                 if (flickerWon) ActivateGene(Gene.FlickerAttraction);
                 if (!IsResident && !field.Contains(head))
                     Exiting = true;
+                bool releasesTail = Body[Body.Count - 1].Equals(head);
                 Body.Insert(0, head);
                 if (habitat != null) LayerOrder.Insert(0, habitat.NewLayerOrder());
-                if (PendingGrowth > 0)
+                if (releasesTail)
+                    DropTail();
+                else if (PendingGrowth > 0)
                     PendingGrowth--;
+                else if (TailGrowthWait == 0)
+                {
+                    TailGrowthWait = null;
+                    Stress = Math.Min(Capacity(night), Stress + TailStress(Gene.TailGrowthCost, night));
+                    ActivateGene(Gene.TailGrowthWindow);
+                    ActivateGene(Gene.TailGrowthCost);
+                }
                 else
                     DropTail();
                 if (Entering && (!IsResident && field.Contains(head) || Body.TrueForAll(field.Contains))) Entering = false;
@@ -591,7 +630,10 @@ namespace Znake
                     else foreach (Cell point in Body) crossing(point);
                 }
                 if (arrived != null)
+                {
                     arrived(head);
+                    if (TailGrowthWait.HasValue) CheckTailGrowthBand(night, Capacity(night));
+                }
 
                 exposure.Light = SenseBody(field, night, random, habitat != null, out exposure.Color);
                 if (choosing && exposure.Light.Feed > priorLight.Feed + ResponseTolerance)
@@ -734,7 +776,7 @@ namespace Znake
         }
 
         private int ChooseHeading(ColorField field, double night, double stressFraction,
-            SaverRandom random, World habitat, out bool flickerWon, out bool jerkTurn)
+            SaverRandom random, World habitat, bool canReverse, out bool flickerWon, out bool jerkTurn)
         {
             jerkTurn = false;
             bool nesting = habitat != null && habitat.HasEgg(Id);
@@ -757,6 +799,7 @@ namespace Znake
             double best = Double.NegativeInfinity, bestWithoutFlicker = best;
             int selected = -1, withoutFlicker = -1;
             int opposite = (Heading + 2) % Cell.Directions.Length;
+            bool hasFreeDirection = false;
             double flicker = (1 - stressFraction) * Express(Gene.FlickerAttraction, night);
             double radius = habitat == null ? 0 : Express(Gene.VisionRadius, night);
             Cell? fruit = habitat == null ? null : habitat.FindVisibleFruit(Body[0], radius, this);
@@ -781,17 +824,26 @@ namespace Znake
                     baseScore += 4 * (distance - World.FoodDistance(Body[0], repellent.Value));
                     if (distance == 0) baseScore -= 13;
                 }
-                if (habitat != null)
-                {
-                    int jumpHeight = habitat.JumpHeight(this, next);
-                    if (jumpHeight > 0)
-                        baseScore -= 4 + 2 * jumpHeight * EffectiveGene(Gene.ManeuverCost, night);
-                }
+                int jumpHeight = habitat == null ? 0 : habitat.JumpHeight(this, next);
+                if (jumpHeight > 0)
+                    baseScore -= 4 + 2 * jumpHeight * EffectiveGene(Gene.ManeuverCost, night);
+                else if (habitat != null || !Body.Contains(next))
+                    hasFreeDirection = true;
                 double score = baseScore + (inside ? flicker * field.Flicker(next, Sensitivity) : 0);
                 if (baseScore > bestWithoutFlicker) { bestWithoutFlicker = baseScore; withoutFlicker = candidate; }
                 if (score > best) { best = score; selected = candidate; }
             }
 
+            if (canReverse && !hasFreeDirection)
+            {
+                Cell rear = Body[0].Move(Cell.Directions[opposite]);
+                if (field.Contains(rear) && !(habitat == null ? Body.Contains(rear) : habitat.IsOccupied(rear)))
+                {
+                    ActivateGene(Gene.MovementDrive);
+                    flickerWon = false;
+                    return opposite;
+                }
+            }
             flickerWon = selected != withoutFlicker;
             return selected;
         }

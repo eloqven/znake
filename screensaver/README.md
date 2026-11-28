@@ -27,6 +27,17 @@ Genes left blank get small random values. An override applies to the first birth
 
 Znake keeps the versioned world and one previous checkpoint in that same local folder. Desktop images stay in memory. The simulation pauses when Windows switches away from the unlocked desktop.
 
+## Headless extinction show
+
+Build with `-Headless` and `-Replay`, then run with FFmpeg on `PATH`.
+
+```powershell
+.\screensaver\out\ZnakeHeadless.exe --until-extinction --background .\screenshot.png --folder .\extinction-run
+.\screensaver\out\ZnakeHeadless.exe --resume --folder .\extinction-run
+```
+
+This mode defaults to 987 random starts, eight-pixel squares, and seed `20261127`. It records each step and streams a 1080p, 12.5 fps replay at game speed once the population reaches zero. Use Ctrl+C to save and stop early.
+
 ## Verify
 
 ```powershell

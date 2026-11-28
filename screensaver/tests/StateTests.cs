@@ -85,10 +85,65 @@ namespace Znake.Tests
                 }
 
                 FruitCheckpoint(Path.Combine(folder, "fruit"));
+                MigrateGrowthGenes(Path.Combine(folder, "legacy.json"));
+                CalmGrowthCheckpoint(Path.Combine(folder, "growth"));
             }
             finally
             {
                 if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            }
+        }
+
+        private static void MigrateGrowthGenes(string path)
+        {
+            Genome genome = Genome.Roll(new SaverRandom(82), new Dictionary<Gene, double> { { Gene.TailRelief, 0.33 } });
+            TestRunner.Near(genome[Gene.TailGrowthCost], 0.33, 1e-9, "New snake defaults use its configured relief");
+            var snake = SnakeTests.Create(genome);
+            snake.Genes[Gene.TailGrowthCost] = 0.47;
+            snake.Genes[Gene.TailRelief] = 0.28;
+            JsonFiles.Write(path, null, snake, false);
+            TestRunner.Near(JsonFiles.Read<Snake>(path, false).Genes[Gene.TailGrowthCost], 0.47, 1e-9,
+                "Saved growth cost is independent of tail relief");
+
+            int previousCount = (int)Gene.StressJerk + 1;
+            Array.Resize(ref snake.Genes.Values, previousCount);
+            Array.Resize(ref snake.Learned, previousCount);
+            JsonFiles.Write(path, null, snake, false);
+            Snake migrated = JsonFiles.Read<Snake>(path, false);
+            TestRunner.Check(migrated.Genes.IsValid() && migrated.Learned.Length == (int)Gene.Count &&
+                migrated.TailGrowthWait == null, "Older snakes extend their saved genome and learned vector");
+            TestRunner.Near(migrated.Genes[Gene.TailRelief], 0.28, 1e-9, "Genome migration preserves existing values");
+            TestRunner.Near(migrated.Genes[Gene.MovementDrive], 0.25, 1e-9, "Older saves default to one move attempt per second");
+            TestRunner.Near(migrated.Genes[Gene.TailGrowthWindow], 0.1, 1e-9, "Older saves default to 90% calm");
+            TestRunner.Near(migrated.Genes[Gene.TailGrowthCost], 0.28, 1e-9, "Older saves copy their own tail relief");
+        }
+
+        private static void CalmGrowthCheckpoint(string folder)
+        {
+            var original = new World(24, 12, 529, null);
+            Snake snake = original.Snakes.Single();
+            snake.Genes[Gene.MovementDrive] = 1;
+            snake.Genes[Gene.VisitorArrival] = 0;
+            snake.MutatedChannels = ColorChannels.None;
+            var grid = ColorGrid.Uniform(24, 12, snake.Skin);
+            for (int tick = 0; tick < 8; tick++) original.Step(grid, 0);
+            DateTime now = DateTime.UtcNow;
+            using (var store = StateStore.Open(folder))
+            {
+                store.Save(original, now);
+                World resumed = store.Load(now.AddSeconds(100));
+                TestRunner.Check(snake.TailGrowthWait > 0 && resumed.Snakes[0].TailGrowthWait == snake.TailGrowthWait,
+                    "The remaining seeded calm wait is saved and ignores time spent closed");
+                int length = snake.Body.Count;
+                for (int tick = 0; tick < 34; tick++)
+                {
+                    original.Step(grid, 0);
+                    resumed.Step(grid, 0);
+                }
+                Snake loaded = resumed.Snakes.Single();
+                TestRunner.Check(snake.Body.Count > length && loaded.Body.SequenceEqual(snake.Body) &&
+                    loaded.Stress == snake.Stress && loaded.TailGrowthWait == snake.TailGrowthWait &&
+                    resumed.RandomState == original.RandomState, "Seeded calm growth continues identically after reload");
             }
         }
 

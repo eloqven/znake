@@ -17,6 +17,7 @@ namespace Znake.Tests
             VisionOverlayDrawsOnlyAroundLivingSnakes();
             SpeedAndDoubleFpsFormatCorrectly();
             CpuEncoderFallbackProducesValidMp4();
+            ExtinctionStreamsAllStepsWithinGameTime();
         }
 
         private static void SnapshotCarriesEffectiveVisionRadiusIncludingZero()
@@ -40,7 +41,7 @@ namespace Znake.Tests
                 TestRunner.Check(lines.Length == 2, "Snapshot log has start and snapshot lines");
                 string snap = lines[1];
                 TestRunner.Check(snap.Contains("\"night\":0.5"), "Snapshot records night context");
-                TestRunner.Check(snap.Contains("\"visionRadius\":10") && snap.Contains("\"visionRadius\":0"),
+                TestRunner.Check(snap.Contains("\"visionRadius\":5.2") && snap.Contains("\"visionRadius\":0"),
                     "Snapshot records effective visionRadius including 0 disable case");
             }
             finally
@@ -187,7 +188,7 @@ namespace Znake.Tests
                     "Successful replay cleans up its frames without modifying other files");
                 TestRunner.Check(code2 == 0 && File.Exists(mp413x) && new FileInfo(mp413x).Length > 0,
                     "30 fps 13x speed CPU render produces non-empty mp4");
-                CheckGameTimedVideo(ffmpeg, mp413x);
+                CheckGameTimedVideo(ffmpeg, mp413x, 160, 100, 9, 5, 95);
             }
             finally
             {
@@ -195,7 +196,52 @@ namespace Znake.Tests
             }
         }
 
-        private static void CheckGameTimedVideo(string ffmpeg, string mp4)
+        private static void ExtinctionStreamsAllStepsWithinGameTime()
+        {
+            string ffmpeg = Znake.Replay.Program.FindFfmpeg();
+            if (ffmpeg == null) return;
+            string folder = Path.Combine(Path.GetTempPath(), "Znake-stream-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var world = new World(16, 9, 77, null, 10);
+                world.StartShow(1, randomSpawn: true, untilExtinction: true);
+                using (ShowLog log = ShowLog.Open(folder))
+                {
+                    log.Start(world, new SaverSettings(), new Rectangle(0, 0, 160, 90), null, Point.Empty);
+                    log.Record(world, 0);
+                    for (int tick = 1; tick <= 3; tick++)
+                    {
+                        world.Ticks = tick;
+                        world.ShowSeconds = tick * World.StepSeconds;
+                        if (tick == 3)
+                        {
+                            world.ShowComplete = true;
+                            world.Fruits.Add(new Fruit(world.NewId(), world.Snakes[0], new Cell(0, 8), 60)
+                                { Tone = new Rgb(1, 0, 0) });
+                            world.Snakes.Clear();
+                        }
+                        log.Record(world, 0);
+                    }
+                }
+                string mp4 = Path.Combine(folder, "stream.mp4");
+                string frames = Path.Combine(folder, "frames");
+                int exit = Znake.Replay.Program.Run(new[]
+                {
+                    "--log", Path.Combine(folder, "show.log.jsonl"), "--out", mp4,
+                    "--frames", frames, "--fps", "12.5", "--speed", "1", "--encoder", "cpu"
+                });
+                TestRunner.Check(exit == 0 && File.Exists(mp4) && !Directory.Exists(frames),
+                    "Extinction replay streams to MP4 without creating a frame directory");
+                CheckGameTimedVideo(ffmpeg, mp4, 1920, 1080, 3, 60, 1020);
+            }
+            finally
+            {
+                if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            }
+        }
+
+        private static void CheckGameTimedVideo(string ffmpeg, string mp4, int width, int height, int frameCount,
+            int fruitX, int fruitY)
         {
             var info = new ProcessStartInfo(ffmpeg,
                 "-nostdin -v error -i \"" + mp4 + "\" -f rawvideo -pix_fmt rgb24 pipe:1")
@@ -207,10 +253,9 @@ namespace Znake.Tests
             {
                 process.StandardOutput.BaseStream.CopyTo(rgb);
                 process.WaitForExit();
-                const int width = 160, height = 100;
-                TestRunner.Check(process.ExitCode == 0 && rgb.Length == 9 * width * height * 3,
-                    "Four seconds of game time at 13x and 30 fps encode nine frames");
-                int terminalFruitPixel = (8 * width * height + 95 * width + 5) * 3;
+                TestRunner.Check(process.ExitCode == 0 && rgb.Length == (long)frameCount * width * height * 3,
+                    "Encoded frames cover the game duration at the requested speed and resolution");
+                int terminalFruitPixel = ((frameCount - 1) * width * height + fruitY * width + fruitX) * 3;
                 byte[] pixels = rgb.GetBuffer();
                 TestRunner.Check(pixels[terminalFruitPixel] > 150 && pixels[terminalFruitPixel + 1] < 75 &&
                     pixels[terminalFruitPixel + 2] < 75, "The last encoded frame includes the terminal scene");

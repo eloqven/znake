@@ -118,13 +118,8 @@ namespace Znake
         {
             Checkpoint latest = JsonFiles.Read<Checkpoint>(path, false);
             latestValid = latest != null && Valid(latest);
-            if (!allowBackupFallback)
-            {
-                if (!latestValid)
-                    throw new InvalidDataException("No complete Znake checkpoint could be read.");
-                latest.World.FadeImprints(Math.Max(0, (now.Ticks - latest.SavedUtcTicks) / (double)TimeSpan.TicksPerSecond));
-                return latest.World;
-            }
+            if (!allowBackupFallback && !latestValid)
+                throw new InvalidDataException("No complete Znake checkpoint could be read.");
 
             Checkpoint loaded = latestValid ? latest : JsonFiles.Read<Checkpoint>(backup, false);
             if (!latestValid && (loaded == null || !Valid(loaded)))
@@ -134,7 +129,8 @@ namespace Znake
                 return null;
             }
 
-            loaded.World.FadeImprints(Math.Max(0, (now.Ticks - loaded.SavedUtcTicks) / (double)TimeSpan.TicksPerSecond));
+            if (!loaded.World.ShowUntilExtinction)
+                loaded.World.FadeImprints(Math.Max(0, (now.Ticks - loaded.SavedUtcTicks) / (double)TimeSpan.TicksPerSecond));
             return loaded.World;
         }
 
@@ -152,7 +148,10 @@ namespace Znake
             if (data.Version != Version || data.SavedUtcTicks <= 0 || data.SavedUtcTicks > DateTime.MaxValue.Ticks ||
                 world == null || world.Width <= 0 || world.Height <= 0 || world.Ticks < 0 || world.NextId < 2 ||
                 world.NextLayerOrder < 0 || world.ShowMoves < 0 || world.ShowCastSize < 0 ||
-                (world.ShowComplete && !world.ShowActive) || (world.ShowActive && world.ShowGoal < 1) ||
+                (world.ShowComplete && !world.ShowActive) ||
+                (world.ShowUntilExtinction
+                    ? !world.ShowActive || !world.ShowNoRespawn || world.ShowGoal != 0 || world.ShowLogOffset < 0
+                    : world.ShowActive && world.ShowGoal < 1) ||
                 !Numbers.Nonnegative(world.GeneEditStep) ||
                 world.Snakes == null || world.Vines == null || world.Fruits == null || world.Imprints == null)
                 return false;
@@ -224,6 +223,7 @@ namespace Znake
                 (snake.SplitTailOpacity.HasValue && snake.SplitTailOpacity.Value != Numbers.Unit(snake.SplitTailOpacity.Value)) ||
                 (snake.IdleColorSeconds.HasValue &&
                     !(snake.IdleColorSeconds.Value >= 0 && snake.IdleColorSeconds.Value < Snake.IdleColorInterval)) ||
+                (snake.TailGrowthWait.HasValue && !Numbers.Nonnegative(snake.TailGrowthWait.Value)) ||
                 !snake.Skin.IsValid() || !snake.StressColor.IsValid() || !snake.DriftColor.IsValid() ||
                 !snake.BirthColor.HasValue || !snake.BirthColor.Value.IsValid() ||
                 (snake.Sensitivity & ~ColorChannels.All) != ColorChannels.None)

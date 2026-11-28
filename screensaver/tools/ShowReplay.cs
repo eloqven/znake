@@ -7,6 +7,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
@@ -27,6 +28,7 @@ namespace Znake.Replay
         [DataMember(Name = "square")] public int Square;
         [DataMember(Name = "cast")] public int Cast;
         [DataMember(Name = "target")] public long Target;
+        [DataMember(Name = "untilExtinction")] public bool UntilExtinction;
         [DataMember(Name = "runSeconds")] public double RunSeconds;
         [DataMember(Name = "timeScale")] public double TimeScale;
         [DataMember(Name = "genes")] public Dictionary<string, double> Genes;
@@ -142,15 +144,21 @@ namespace Znake.Replay
             string folder = Path.GetDirectoryName(Path.GetFullPath(log));
             if (output == null) output = Path.Combine(folder, "show-replay.mp4");
 
-            List<Record> records = ReadLog(log);
+            IEnumerable<Record> records = ReadLog(log);
             Record start = records.FirstOrDefault(record => record.Type == "start");
             if (start == null)
             {
                 Console.Error.WriteLine("The log has no start record.");
                 return 1;
             }
-            List<Record> scenes = records
-                .Where(record => record.Type == "snapshot" || record.Type == "complete")
+            IEnumerable<Record> snapshots = records.Where(record => record.Type == "snapshot" || record.Type == "complete");
+            string backgroundPath = backgroundOverride != null
+                ? (backgroundOverride == "none" ? null : backgroundOverride)
+                : (start.Background == null ? null : Path.Combine(folder, start.Background));
+            if (start.UntilExtinction && !keepFrames)
+                return EncodeExtinctionReplay(snapshots, start, backgroundPath, output, fps, speed, encoder, visionOverlay);
+
+            List<Record> scenes = snapshots
                 .OrderBy(record => record.VisibleSeconds)
                 .ToList();
             if (scenes.Count == 0)
@@ -161,6 +169,7 @@ namespace Znake.Replay
 
             long frameLimit = 0;
             long[] sceneFrames = null;
+            gameTime |= start.UntilExtinction;
             if (gameTime)
             {
                 double startSeconds = scenes[0].VisibleSeconds;
@@ -177,9 +186,6 @@ namespace Znake.Replay
                 sceneFrames = timeline.Select(scene => scene.Frame).ToArray();
             }
             double effectiveHold = ComputeHold(hold, speed);
-            string backgroundPath = backgroundOverride != null
-                ? (backgroundOverride == "none" ? null : backgroundOverride)
-                : (start.Background == null ? null : Path.Combine(folder, start.Background));
             using (Bitmap background = LoadBackground(backgroundPath, start))
             {
                 string frameRoot = frames == null ? folder : Path.GetFullPath(frames);
@@ -196,10 +202,7 @@ namespace Znake.Replay
                     using (Bitmap frame = new Bitmap(background.Width, background.Height, PixelFormat.Format32bppArgb))
                     using (Graphics graphics = Graphics.FromImage(frame))
                     {
-                        graphics.CompositingMode = CompositingMode.SourceCopy;
-                        graphics.DrawImageUnscaled(background, 0, 0);
-                        graphics.CompositingMode = CompositingMode.SourceOver;
-                        DrawScene(graphics, start, scenes[index], visionOverlay);
+                        PaintFrame(graphics, background, start, scenes[index], visionOverlay);
                         frame.Save(path, ImageFormat.Png);
                     }
                     if (index % 100 == 0 || index == scenes.Count - 1)
@@ -252,6 +255,146 @@ namespace Znake.Replay
                 }
             }
             return 0;
+        }
+
+        private static int EncodeExtinctionReplay(IEnumerable<Record> scenes, Record start, string backgroundPath,
+            string output, double fps, double speed, string encoder, bool visionOverlay)
+        {
+            string ffmpeg = FindFfmpeg();
+            if (ffmpeg == null)
+            {
+                Console.Error.WriteLine("ffmpeg is required to stream the extinction replay.");
+                return 1;
+            }
+
+            string temporary = output + "." + Guid.NewGuid().ToString("N") + ".mp4";
+            try
+            {
+                using (Bitmap background = LoadBackground(backgroundPath, start))
+                {
+                    string codec = SelectCodec(ffmpeg, encoder);
+                    Console.WriteLine("Streaming " + start.Cast + "-snake replay with " + codec);
+                    int exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, codec, visionOverlay);
+                    if (exit != 0 && codec != "libx264")
+                    {
+                        Console.WriteLine("GPU encoder exited with " + exit + ". Retrying with libx264.");
+                        exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, "libx264", visionOverlay);
+                    }
+                    if (exit != 0) return exit;
+                }
+                if (File.Exists(output)) File.Replace(temporary, output, null);
+                else File.Move(temporary, output);
+                Console.WriteLine("wrote " + output);
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.Message);
+                return 1;
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+        }
+
+        private static int StreamEncode(string ffmpeg, IEnumerable<Record> scenes, Record start, Bitmap background,
+            string output, double fps, double speed, string codec, bool visionOverlay)
+        {
+            string dimensions = background.Width + "x" + background.Height;
+            string filter = dimensions == "1920x1080" ? "" :
+                " -vf \"scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1\"";
+            string arguments = "-hide_banner -loglevel error -y -f rawvideo -pixel_format bgra -video_size " + dimensions +
+                " -framerate " + fps.ToString("0.###", CultureInfo.InvariantCulture) + " -i pipe:0" + filter +
+                " -pix_fmt yuv420p " + String.Join(" ", BuildEncoderArgs(codec)) + " -movflags +faststart \"" + output + "\"";
+            var info = new ProcessStartInfo(ffmpeg, arguments)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true
+            };
+            using (Process process = Process.Start(info))
+            {
+                IOException pipeError = null;
+                try
+                {
+                    using (Stream input = process.StandardInput.BaseStream)
+                    using (var frame = new Bitmap(background.Width, background.Height, PixelFormat.Format32bppArgb))
+                    {
+                        var pixels = new byte[checked(frame.Width * frame.Height * 4)];
+                        Record painted = null;
+                        long framesWritten = 0;
+                        StreamTimeline(scenes, fps, speed, (scene, copies) =>
+                        {
+                            if (painted != scene)
+                            {
+                                using (Graphics graphics = Graphics.FromImage(frame))
+                                    PaintFrame(graphics, background, start, scene, visionOverlay);
+                                CopyPixels(frame, pixels);
+                                painted = scene;
+                            }
+                            for (long copy = 0; copy < copies; copy++) input.Write(pixels, 0, pixels.Length);
+                            framesWritten += copies;
+                            if (framesWritten % 250 < copies || scene.Complete)
+                                Console.WriteLine("streamed " + framesWritten + " frames through tick " + scene.Tick);
+                        });
+                    }
+                }
+                catch (IOException error) { pipeError = error; }
+                finally { process.WaitForExit(); }
+                if (pipeError != null && process.ExitCode == 0) throw pipeError;
+                return process.ExitCode;
+            }
+        }
+
+        private static void StreamTimeline(IEnumerable<Record> scenes, double fps, double speed, Action<Record, long> writeFrames)
+        {
+            Record lastScene = null;
+            Record pendingFrame = null;
+            long frameCount = 0;
+            foreach (Record scene in scenes)
+            {
+                if (scene.Tick != (lastScene == null ? 0 : lastScene.Tick + 1) ||
+                    Math.Abs(scene.VisibleSeconds - scene.Tick * World.StepSeconds) > 1e-6)
+                    throw new InvalidDataException("Missing or out-of-order extinction replay step at tick " + scene.Tick + ".");
+                lastScene = scene;
+                long framesAtStep = (long)Math.Round(ComputeHold(scene.VisibleSeconds, speed) * fps);
+                if (framesAtStep > frameCount)
+                {
+                    // Reserve the last frame so extinction can replace it even at low playback frame rates.
+                    if (pendingFrame != null) writeFrames(pendingFrame, 1);
+                    long copies = framesAtStep - frameCount - 1;
+                    if (copies > 0) writeFrames(scene, copies);
+                    pendingFrame = scene;
+                    frameCount = framesAtStep;
+                }
+                if (scene.Complete) break;
+            }
+            if (lastScene == null) throw new InvalidDataException("The log has no scene snapshots.");
+            writeFrames(lastScene, 1);
+        }
+
+        private static void PaintFrame(Graphics graphics, Bitmap background, Record start, Record scene, bool visionOverlay)
+        {
+            graphics.CompositingMode = CompositingMode.SourceCopy;
+            graphics.DrawImageUnscaled(background, 0, 0);
+            graphics.CompositingMode = CompositingMode.SourceOver;
+            DrawScene(graphics, start, scene, visionOverlay);
+        }
+
+        private static void CopyPixels(Bitmap frame, byte[] pixels)
+        {
+            var bounds = new Rectangle(0, 0, frame.Width, frame.Height);
+            BitmapData data = frame.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int rowBytes = frame.Width * 4;
+                if (data.Stride == rowBytes) Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+                else
+                    for (int row = 0; row < frame.Height; row++)
+                        Marshal.Copy(IntPtr.Add(data.Scan0, row * data.Stride), pixels, row * rowBytes, rowBytes);
+            }
+            finally { frame.UnlockBits(data); }
         }
 
         private static string FramePath(string folder, int index)
@@ -378,9 +521,9 @@ namespace Znake.Replay
             return args[++index];
         }
 
-        private static List<Record> ReadLog(string path)
+        private static IEnumerable<Record> ReadLog(string path)
         {
-            var records = new List<Record>();
+            var serializer = new DataContractJsonSerializer(typeof(Record));
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             using (var reader = new StreamReader(file, Encoding.UTF8))
             {
@@ -388,19 +531,20 @@ namespace Znake.Replay
                 while ((line = reader.ReadLine()) != null)
                 {
                     if (String.IsNullOrWhiteSpace(line)) continue;
+                    Record record;
                     try
                     {
-                        var serializer = new DataContractJsonSerializer(typeof(Record));
                         using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(line)))
-                            records.Add((Record)serializer.ReadObject(stream));
+                            record = (Record)serializer.ReadObject(stream);
                     }
                     catch (SerializationException)
                     {
                         // A live writer can leave the final line incomplete; keep what is complete.
+                        continue;
                     }
+                    if (record != null) yield return record;
                 }
             }
-            return records;
         }
 
         private static Bitmap LoadBackground(string path, Record start)
@@ -551,7 +695,8 @@ namespace Znake.Replay
             using (var accent = new SolidBrush(Color.FromArgb(255, 150, 224, 168)))
             {
                 int cast = start.Cast > 0 ? start.Cast : 55;
-                graphics.DrawString(cast + "-SNAKE SHOW" + (scene.Complete ? " COMPLETE" : ""),
+                string outcome = scene.Complete ? (start.UntilExtinction ? " EXTINCT" : " COMPLETE") : "";
+                graphics.DrawString(cast + "-SNAKE SHOW" + outcome,
                     titleFont, accent, x, y);
                 graphics.DrawString("MOVES " + scene.Moves.ToString("N0", CultureInfo.InvariantCulture) +
                     "    SNAKES " + scene.Population, font, bright, x, y + 28);

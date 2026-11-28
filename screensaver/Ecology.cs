@@ -115,11 +115,12 @@ namespace Znake
             if (index < 0) return false;
             Fruit meal = world.Fruits[index];
             world.Fruits.RemoveAt(index);
-            snake.Energy = Math.Max(0, Numbers.Finite(snake.Energy + (meal.Antifruit ? -1 : 1)));
+            double direction = meal.Antifruit ? -1 : 1;
+            snake.Energy = Math.Max(0, Numbers.Finite(snake.Energy + direction * 0.15));
+            double capacity = snake.Capacity(night);
+            snake.Stress = Math.Max(0, Math.Min(capacity, snake.Stress - direction * 0.08 * capacity));
             if (world.WidgetSquare != 0)
             {
-                snake.Stress = meal.Antifruit ? Math.Min(snake.Capacity(night), snake.Stress + 1) :
-                    Math.Max(0, snake.Stress - 1);
                 snake.LastFruitTick = world.Ticks;
                 snake.LastFruitWasAnti = meal.Antifruit;
                 snake.ApplyFruitTimer(night, meal.Antifruit);

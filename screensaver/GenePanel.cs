@@ -273,11 +273,14 @@ namespace Znake
                 case Gene.BirthColorGradient: return "Controls how sharply the birth-color reward falls off for nearby colors.";
                 case Gene.VisionRadius: return "Sees fruit in all directions. 0 disables food sight, 5 sees five squares, and 100 sees the whole arena.";
                 case Gene.LengthComfort: return "Controls extra energy drain and stress away from the preferred body length.";
-                case Gene.FruitInheritance: return "Sets how strongly a vine fruit's donor genes blend into this snake's genes.";
+                case Gene.FruitInheritance: return "One fifth of the expressed value is the share of donor genes blended in per bite.";
                 case Gene.SquareRecovery: return "Positive values speed up worn squares recovering. Negative values slow them down.";
-                case Gene.FruitSurge: return "Moves of doubled speed, acceleration, feeding and light-stress resistance per berry. Berry timers stack independently, and vision doubles for at least eight moves.";
+                case Gene.FruitSurge: return "Each bite uses a quarter of this move count. Every net stack changes power and vision by 4%, capped at 10% either way. Vision lasts at least two moves.";
                 case Gene.MissedMoveStress: return "Stress per missed move. The first four misses are faint. The fifth adds the full base, then the cost climbs with the streak. The parked color scales it. Moving resets the streak.";
                 case Gene.StressJerk: return "Chance of an automatic random turn or sprint. Recent stress spikes and time spent at high stress raise the chance.";
+                case Gene.MovementDrive: return "Minimum autonomous move attempts per game second. 25% gives one, and 100% gives four. An active drive can reverse into a free square at a dead end.";
+                case Gene.TailGrowthWindow: return "Maximum stress as a share of capacity while waiting to grow a tail square. 10% requires at least 90% calm.";
+                case Gene.TailGrowthCost: return "Stress paid for a calm-growth square. Starts at Tail Relief and uses the same formula.";
                 default: return "";
             }
         }
@@ -538,8 +541,10 @@ namespace Znake
             }
             switch (gene)
             {
-                case Gene.Speed: case Gene.Acceleration: case Gene.SpeedVariability:
-                    output = "Movement pace"; return new[] { Gene.Speed, Gene.Acceleration, Gene.SpeedVariability };
+                case Gene.Speed: case Gene.Acceleration: case Gene.SpeedVariability: case Gene.MovementDrive:
+                    output = "Movement pace"; return new[] { Gene.Speed, Gene.Acceleration, Gene.SpeedVariability, Gene.MovementDrive };
+                case Gene.TailGrowthWindow: case Gene.TailGrowthCost:
+                    output = "Calm tail growth"; return new[] { Gene.TailGrowthWindow, Gene.TailGrowthCost, Gene.TailDwell };
                 case Gene.Sprint: case Gene.SprintFrequency: case Gene.SprintDuration: case Gene.SprintCost:
                     output = "Sprint cycle"; return new[] { Gene.Sprint, Gene.SprintFrequency, Gene.SprintDuration, Gene.SprintCost };
                 case Gene.BirthColorFeed: case Gene.BirthColorGradient:

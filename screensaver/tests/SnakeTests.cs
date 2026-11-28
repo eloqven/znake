@@ -86,6 +86,116 @@ namespace Znake.Tests
             CrossingOpacity();
             StressStripe();
             SandboxBorder();
+            MovementDriveCadence();
+            MovementDriveAtDeadEnds();
+            CalmTailGrowth();
+        }
+
+        private static void MovementDriveCadence()
+        {
+            var slow = Create(new Genome());
+            var driven = Create(new Genome());
+            var fast = Create(new Genome());
+            slow.Genes[Gene.MovementDrive] = 0.25;
+            driven.Genes[Gene.MovementDrive] = 1;
+            fast.Genes[Gene.MovementDrive] = 1;
+            fast.Speed = 20;
+            var random = new SaverRandom(531);
+            var field = new ColorField(ColorGrid.Uniform(80, 12, Rgb.StartingGreen), null, null);
+            for (int tick = 0; tick < 13; tick++)
+            {
+                slow.Advance(field, 0, World.StepSeconds, random, null, null);
+                driven.Advance(field, 0, World.StepSeconds, random, null, null);
+                fast.Advance(field, 0, World.StepSeconds, random, null, null);
+            }
+            TestRunner.Check(slow.Moves == 1 && driven.Moves == 4 && fast.Moves > 4,
+                "Stronger drive raises the cadence floor while ordinary speed may exceed it");
+        }
+
+        private static void MovementDriveAtDeadEnds()
+        {
+            var genes = new Genome();
+            genes[Gene.MovementDrive] = 1;
+            genes[Gene.MissedMoveStress] = 0.2;
+            var start = new Cell(0, 0);
+            var rear = new Cell(1, 0);
+            ColorGrid grid = ColorGrid.Uniform(2, 1, Rgb.StartingGreen);
+            var world = new World(2, 1, 42, null, 8);
+            var snake = new Snake(world.Snakes[0].Id, true, genes, Rgb.StartingGreen, new List<Cell> { start, rear }, 2);
+            world.Snakes[0] = snake;
+            snake.Motion = 0.75;
+            world.Step(grid, 0);
+            TestRunner.Check(snake.Moves == 0 && snake.ConsecutiveMissedMoves == 1,
+                "Drive attempts a move and counts a miss when the only reverse square is occupied");
+            snake.EatTail(0);
+            snake.Motion = 0.75;
+            world.Step(grid, 0);
+            TestRunner.Check(snake.Moves == 1 && snake.Body[0].Equals(rear) && snake.ConsecutiveMissedMoves == 0,
+                "Drive can reverse at a dead end when the rear square is free");
+
+            var field = new ColorField(ColorGrid.Uniform(20, 12, Rgb.StartingGreen), null, null);
+            var manual = new ManualSteering { Paused = true, Heading = 0 };
+            var parked = Create(genes);
+            parked.Motion = 0.75;
+            var random = new SaverRandom(531);
+            parked.Advance(field, 0, World.StepSeconds, random, null, null, null, manual);
+            TestRunner.Check(parked.Moves == 0 && parked.Motion < 1 && parked.TailGrowthWait == null,
+                "Manual pause uses ordinary motion accounting and pauses the calm wait");
+            manual.Paused = false;
+            manual.SingleMove = true;
+            parked.Speed = 50;
+            parked.Advance(field, 0, World.StepSeconds, random, null, null, null, manual);
+            TestRunner.Check(parked.Moves == 1 && parked.Body[0].Equals(new Cell(5, 3)) && parked.Motion == 0,
+                "Single-step control takes exactly one move in the requested heading");
+        }
+
+        private static void CalmTailGrowth()
+        {
+            var genes = new Genome();
+            genes[Gene.MovementDrive] = 1;
+            genes[Gene.TailGrowthWindow] = 0.10;
+            genes[Gene.TailGrowthCost] = 0.25;
+            var snake = Create(genes);
+            snake.MutatedChannels = ColorChannels.None;
+            snake.Stress = 0.08;
+            snake.Energy = 0.5;
+            var field = new ColorField(ColorGrid.Uniform(20, 12, Rgb.StartingGreen), null, null);
+            var random = new SaverRandom(531);
+            snake.Advance(field, 0, World.StepSeconds, random, null, null);
+            double wait = snake.TailGrowthWait.GetValueOrDefault() + World.StepSeconds;
+            TestRunner.Check(wait >= 0.75 * 1.25 && wait <= 1.25 * 1.25,
+                "At 90% calm the seeded wait is 75% to 125% of the tail-loss dwell time");
+            var manual = new ManualSteering { Paused = true, Heading = 0 };
+            snake.Advance(field, 0, World.StepSeconds, random, null, null, null, manual);
+            TestRunner.Near(snake.TailGrowthWait.Value + World.StepSeconds, wait, 1e-9, "Paused time leaves the wait in place");
+            snake.Stress = 0.081;
+            snake.Advance(field, 0, World.StepSeconds, random, null, null);
+            TestRunner.Check(snake.TailGrowthWait == null, "Leaving the calm band clears the wait");
+            snake.Stress = 0;
+            while (snake.Body.Count == 3 && snake.Moves < 12)
+                snake.Advance(field, 0, World.StepSeconds, random, null, null);
+            TestRunner.Check(snake.Body.Count == 4 && snake.TailGrowthWait == null && snake.Energy == 0.5,
+                "An eligible driven move grows one tail square and resets the wait without spending energy");
+            TestRunner.Near(snake.Stress, 0.077, 1e-9, "Calm growth pays the tail-square formula as stress");
+
+            snake.TailGrowthWait = 0;
+            snake.PendingGrowth = 1;
+            snake.Motion = 0.75;
+            snake.Advance(field, 0, World.StepSeconds, random, null, null);
+            TestRunner.Check(snake.Body.Count == 5 && snake.PendingGrowth == 0 && snake.TailGrowthWait == 0,
+                "Scheduled food growth takes priority over a ready calm-growth purchase");
+            TestRunner.Near(snake.Stress, 0.077, 1e-9, "Scheduled food growth does not pay calm-growth stress");
+
+            var curling = new Snake(1, true, genes, Rgb.StartingGreen,
+                new List<Cell> { new Cell(0, 0), new Cell(0, 1), new Cell(1, 1), new Cell(1, 0) }, 3)
+            {
+                Motion = 0.75, TailGrowthWait = 0, PendingGrowth = 1, MutatedChannels = ColorChannels.None
+            };
+            var loop = new ColorField(ColorGrid.Uniform(2, 2, Rgb.StartingGreen), null, null);
+            curling.Advance(loop, 0, World.StepSeconds, random, null, null);
+            TestRunner.Check(curling.Body.Count == 4 && curling.Body[0].Equals(new Cell(1, 0)) &&
+                curling.PendingGrowth == 1 && curling.TailGrowthWait == 0 && curling.Stress == 0,
+                "A move into the old tail releases that square and preserves both growth opportunities");
         }
 
         private static void RelativeSteering(bool resident, int heading, Cell behind, Cell turn)

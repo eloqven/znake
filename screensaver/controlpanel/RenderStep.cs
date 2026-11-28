@@ -176,6 +176,7 @@ namespace Znake.ControlPanel
                 + " --out \"" + mp4 + "\""
                 + " --fps " + fps.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
                 + " --speed " + speed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
+                + " --game-time"
                 + " --encoder " + encoder;
             if (vision) args += " --vision";
             return args;

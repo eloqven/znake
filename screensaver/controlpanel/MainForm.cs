@@ -165,11 +165,28 @@ namespace Znake.ControlPanel
                 settings.Save(dataRoot);
             };
 
+            bool closeAfterRun = false;
             FormClosing += delegate(object s, FormClosingEventArgs e)
             {
+                if (runStep.Machine.State == RunStepState.Running)
+                {
+                    runStep.RequestStop();
+                    if (e.CloseReason != CloseReason.WindowsShutDown)
+                    {
+                        e.Cancel = true;
+                        closeAfterRun = true;
+                        return;
+                    }
+                }
                 preview.PersistToSettings(settings);
                 settings.Save(dataRoot);
                 CleanupNotifyIcon();
+            };
+            runStep.RunEnded += delegate
+            {
+                if (!closeAfterRun) return;
+                closeAfterRun = false;
+                Close();
             };
         }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace Znake.Tests
 {
@@ -8,11 +9,38 @@ namespace Znake.Tests
         public static void Run()
         {
             StateMachineTransitions();
+            LaunchFailureLeavesRunRecoverable();
             LogTailPartialLine();
             LayerToggleOpacity();
             VisionToggle();
             StoppedHistoryRecording();
             PostRunSummaryState();
+        }
+
+        private static void LaunchFailureLeavesRunRecoverable()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "Znake-panel-launch-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string runner = Path.Combine(folder, "invalid.exe");
+                File.WriteAllText(runner, "not an executable");
+                var settings = new Znake.ControlPanel.AppSettings { RunnerExeOverride = runner };
+                var history = new Znake.ControlPanel.HistoryStore(folder);
+                using (var step = new Znake.ControlPanel.RunStep(settings, history, new Znake.ControlPanel.GridPreview()))
+                {
+                    step.StartRun(Path.Combine(folder, "run"), false);
+                    TestRunner.Check(step.Machine.State == Znake.ControlPanel.RunStepState.Failed &&
+                        step.Machine.CanNewRun && !step.Machine.CanStop && !step.Machine.CanRender &&
+                        !String.IsNullOrEmpty(step.Machine.FailureMessage),
+                        "An unlaunchable runner leaves the panel in a recoverable failed state");
+                    TestRunner.Check(history.List().Count == 0, "A failed launch creates no run history");
+                }
+            }
+            finally
+            {
+                Directory.Delete(folder, true);
+            }
         }
 
         private static void StateMachineTransitions()
@@ -139,10 +167,11 @@ namespace Znake.Tests
                 var store = new Znake.ControlPanel.HistoryStore(tmpDir);
                 string folder = System.IO.Path.Combine(tmpDir, "run001");
                 System.IO.Directory.CreateDirectory(folder);
-                store.RecordStopped(folder, 12345u);
+                store.RecordOutcome(folder, 12345u, null, "stopped", null);
 
                 var list = store.List();
-                TestRunner.Check(list.Count == 1, "HistoryStore has one entry after RecordStopped");
+                TestRunner.Check(list.Count == 1 && list[0].Status == "stopped",
+                    "History records a stopped run without a progress file");
                 TestRunner.Check(list[0].Seed == 12345u, "HistoryEntry Seed correct");
             }
             finally

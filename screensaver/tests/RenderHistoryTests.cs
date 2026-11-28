@@ -27,6 +27,7 @@ namespace Znake.Tests
 
             TestRunner.Check(args.Contains("--fps 30"),    "RenderStep: fps 30");
             TestRunner.Check(args.Contains("--speed 13"),  "RenderStep: speed 13");
+            TestRunner.Check(args.Contains("--game-time"), "RenderStep renders by recorded game time");
             TestRunner.Check(args.Contains("--vision"),    "RenderStep: vision flag");
             TestRunner.Check(args.Contains("--encoder auto"), "RenderStep: encoder auto");
             TestRunner.Check(args.Contains("--log \"/run/show.log.jsonl\""), "RenderStep: --log flag");
@@ -106,7 +107,7 @@ namespace Znake.Tests
                 var history = new Znake.ControlPanel.HistoryStore(tmpDir);
                 string folder = System.IO.Path.Combine(tmpDir, "run001");
                 System.IO.Directory.CreateDirectory(folder);
-                history.RecordStopped(folder, 99u);
+                history.RecordOutcome(folder, 99u, null, "stopped", null);
 
                 bool starred = history.ToggleStar(folder);
                 TestRunner.Check(starred, "ToggleStar returns true");

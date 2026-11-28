@@ -16,6 +16,7 @@ namespace Znake.Tests
             RandomSpawnRejectsCastLargerThanFreeCells();
             ValidateOnlyChecksCastWithoutCreatingFolder();
             StopFileEndsRunCleanlyAndResumeContinues();
+            PacedRunAndResumeMatchGameTime();
             ResumeRejectsInvalidManualCheckpointEdit();
             ZeroResidentNoRespawnShowCheckpointsCleanly();
         }
@@ -190,6 +191,45 @@ namespace Znake.Tests
             finally
             {
                 if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        private static void PacedRunAndResumeMatchGameTime()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "Znake-pacing-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string bg = Path.Combine(folder, "background.png");
+                WriteSolidPng(bg, 160, 120, Color.FromArgb(54, 177, 80));
+                string savedSnake = Path.Combine(folder, "no-saved-snake.json");
+                string progressPath = Path.Combine(folder, "progress.json");
+                int exitCode = Znake.Headless.Program.Run(new[]
+                {
+                    "--folder", folder, "--background", bg, "--saved-snake", savedSnake,
+                    "--cast", "4", "--square", "16", "--seconds", "1.6", "--pace", "1", "--no-replay"
+                });
+                var progress = JsonFiles.Read<Znake.Headless.ProgressRecord>(progressPath, false);
+                TestRunner.Check(exitCode == 0 && progress != null && progress.Status == "time-limit",
+                    "The paced run reaches its first time limit");
+                TestRunner.Near(progress.WallSeconds, 1.6, 0.6, "1x wall time matches game time");
+
+                exitCode = Znake.Headless.Program.Run(new[]
+                {
+                    "--folder", folder, "--resume", "--seconds", "3.2", "--pace", "1", "--no-replay"
+                });
+                progress = JsonFiles.Read<Znake.Headless.ProgressRecord>(progressPath, false);
+                TestRunner.Check(exitCode == 0 && progress != null && progress.Status == "time-limit",
+                    "The paced resume reaches the extended time limit");
+                TestRunner.Near(progress.WallSeconds, 1.6, 0.6, "1x resume paces only the added game time");
+                string finalScene = File.ReadLines(Path.Combine(folder, "show.log.jsonl")).Last();
+                TestRunner.Check(finalScene.Contains("\"type\":\"complete\"") &&
+                    finalScene.Contains("\"visibleSeconds\":3.2"),
+                    "An extended run appends a terminal scene at the new game time");
+            }
+            finally
+            {
+                Directory.Delete(folder, true);
             }
         }
 

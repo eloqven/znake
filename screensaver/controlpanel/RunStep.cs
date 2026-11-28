@@ -1,7 +1,8 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
-using System.Runtime.Serialization;
 using System.Windows.Forms;
 using Znake.Headless;
 
@@ -21,11 +22,16 @@ namespace Znake.ControlPanel
         private string  outputFolder;
         private string  stopFilePath;
         private LogTail logTail;
-        private bool    isResume;
+        private string runStartedUtc;
+        private string runBackground;
+        private uint runSeed;
+        private readonly Stopwatch stopWait = new Stopwatch();
+        private bool runnerKilled;
 
         // timers
         private readonly Timer statsTimer    = new Timer { Interval = 750 };
         private readonly Timer geometryTimer = new Timer { Interval = 1000 };
+        private readonly Timer countdownTimer = new Timer { Interval = 1000 };
 
         // stats controls
         private readonly Label lblState      = new Label { AutoSize = true };
@@ -47,6 +53,7 @@ namespace Znake.ControlPanel
 
         public event EventHandler ProceedToRender;
         public event EventHandler<string> OutputFolderReady;
+        public event EventHandler RunEnded;
 
         public string OutputFolder { get { return outputFolder; } }
         public RunStateMachine Machine { get { return machine; } }
@@ -59,6 +66,7 @@ namespace Znake.ControlPanel
             Build();
             statsTimer.Tick    += OnStatsTick;
             geometryTimer.Tick += OnGeometryTick;
+            countdownTimer.Tick += OnCountdownTick;
             UpdateButtons();
         }
 
@@ -70,38 +78,44 @@ namespace Znake.ControlPanel
 
         public void StartRun(string folder, bool resume)
         {
-            if (machine.State == RunStepState.Running) return;
+            if (runnerProcess != null) return;
 
-            isResume = resume;
-            outputFolder  = folder;
-            stopFilePath  = Path.Combine(folder, "stop.signal");
-            Directory.CreateDirectory(folder);
-            if (File.Exists(stopFilePath))
+            countdownTimer.Stop();
+            stopWait.Reset();
+            runnerKilled = false;
+            outputFolder = null;
+            lblGameSecs.Text = lblPopulation.Text = lblMoves.Text = "";
+            try
             {
-                try { File.Delete(stopFilePath); } catch (IOException) { }
+                outputFolder = Path.GetFullPath(folder);
+                if (!resume) Directory.CreateDirectory(outputFolder);
+                stopFilePath = Path.Combine(outputFolder, "stop-" + Guid.NewGuid().ToString("N") + ".signal");
+                logTail = new LogTail(Path.Combine(outputFolder, "show.log.jsonl"));
+                geometryTimer.Interval = Math.Max(500, (int)(settings.Setup.SnapshotSeconds * 1000));
+                runSeed = settings.Setup.Seed;
+                runBackground = settings.Setup.BackgroundPath;
+                runStartedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                runnerProcess = Process.Start(BuildProcessStartInfo(settings.ResolveRunnerExe(), outputFolder, resume));
+                if (runnerProcess == null) throw new InvalidOperationException("The runner could not be started.");
             }
-
-            string logPath = Path.Combine(folder, "show.log.jsonl");
-            logTail = new LogTail(logPath);
-
-            geometryTimer.Interval = Math.Max(500, (int)(settings.Setup.SnapshotSeconds * 1000));
-
-            string runner = settings.ResolveRunnerExe();
-            var psi = BuildProcessStartInfo(runner, folder, resume);
-
-            runnerProcess = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            runnerProcess.Exited += OnRunnerExited;
-
+            catch (Exception error)
+            {
+                machine.MarkFailed(error.Message);
+                lblState.Text = "Failed";
+                ShowSummaryBanner();
+                UpdateButtons();
+                return;
+            }
             machine.BeginRun();
             UpdateButtons();
+            UpdateCountdownLabel();
             lblState.Text = "Running…";
             pnlSummary.Visible = false;
 
-            runnerProcess.Start();
             statsTimer.Start();
             geometryTimer.Start();
 
-            if (OutputFolderReady != null) OutputFolderReady(this, folder);
+            if (OutputFolderReady != null) OutputFolderReady(this, outputFolder);
         }
 
         private ProcessStartInfo BuildProcessStartInfo(string runner, string folder, bool resume)
@@ -117,58 +131,58 @@ namespace Znake.ControlPanel
 
         public void RequestStop()
         {
-            if (machine.State != RunStepState.Running) return;
-            if (!String.IsNullOrEmpty(stopFilePath))
-            {
-                try { File.WriteAllText(stopFilePath, "stop"); }
-                catch (Exception) { }
-            }
-            // poll up to 4 s for natural exit
-            if (runnerProcess != null && !runnerProcess.HasExited)
-            {
-                runnerProcess.WaitForExit(4000);
-                if (!runnerProcess.HasExited)
-                {
-                    try { runnerProcess.Kill(); } catch (Exception) { }
-                }
-            }
+            if (runnerProcess == null || stopWait.IsRunning || runnerProcess.HasExited) return;
+
+            stopWait.Start();
+            lblState.Text = "Stopping…";
+            try { File.WriteAllText(stopFilePath, "stop"); }
+            catch (IOException error) { lblState.Text = "Stop signal failed: " + error.Message; }
+            catch (UnauthorizedAccessException error) { lblState.Text = "Stop signal failed: " + error.Message; }
+            UpdateButtons();
         }
 
         // ── Timer Callbacks ──────────────────────────────────────────────────
 
         private void OnStatsTick(object sender, EventArgs e)
         {
-            if (String.IsNullOrEmpty(outputFolder)) return;
-            string path = Path.Combine(outputFolder, "progress.json");
-            ProgressRecord rec = JsonFiles.Read<ProgressRecord>(path, false);
-            if (rec == null) return;
-
-            lblGameSecs.Text   = "Game: " + rec.GameSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "s";
-            lblPopulation.Text = "Pop: " + rec.Population + "/" + rec.Cast;
-            lblMoves.Text      = "Moves: " + rec.Moves;
-
-            ClassifyAndFinalize(rec);
-
-            UpdateButtons();
-            UpdateCountdownLabel();
+            if (runnerProcess == null) return;
+            bool exited = runnerProcess.HasExited;
+            ProgressRecord onDisk = JsonFiles.Read<ProgressRecord>(Path.Combine(outputFolder, "progress.json"), false);
+            ProgressRecord current = IsCurrentProgress(onDisk) ? onDisk : null;
+            if (current != null)
+            {
+                lblGameSecs.Text   = "Game: " + current.GameSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s";
+                lblPopulation.Text = "Pop: " + current.Population + "/" + current.Cast;
+                lblMoves.Text      = "Moves: " + current.Moves;
+            }
+            if (exited)
+            {
+                FinishRun(current, onDisk);
+            }
+            else if (stopWait.ElapsedMilliseconds >= 4000 && !runnerKilled)
+            {
+                try
+                {
+                    runnerProcess.Kill();
+                    runnerKilled = true;
+                }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception error)
+                {
+                    lblState.Text = "Could not stop the runner: " + error.Message;
+                    stopWait.Restart();
+                }
+            }
         }
 
-        private void ClassifyAndFinalize(ProgressRecord rec)
+        private bool IsCurrentProgress(ProgressRecord progress)
         {
-            if (rec == null || machine.State != RunStepState.Running) return;
-            string status = rec.Status ?? "";
-            if (IsOneOf(status, "complete", "extinct", "time-limit"))
-            {
-                bool extinct = String.Equals(status, "extinct", StringComparison.OrdinalIgnoreCase)
-                    || rec.Population == 0;
-                machine.MarkCompleted(extinct);
-                FinalizeRun();
-            }
-            else if (IsOneOf(status, "failed", "error", "replay-failed", "replay-missing"))
-            {
-                machine.MarkFailed("Runner reported " + status + ".");
-                FinalizeRun();
-            }
+            if (progress == null) return false;
+            if (progress.StopFile != null)
+                return String.Equals(progress.StopFile, stopFilePath, StringComparison.OrdinalIgnoreCase);
+
+            // Older runner overrides write the same UTC timestamp format but omit the stop-file path.
+            return String.CompareOrdinal(progress.UpdatedUtc, runStartedUtc) >= 0;
         }
 
         private static bool IsOneOf(string status, params string[] candidates)
@@ -187,7 +201,7 @@ namespace Znake.ControlPanel
             {
                 var scene = new GridSceneState
                 {
-                    BackgroundPath = settings.Setup.BackgroundPath,
+                    BackgroundPath = runBackground,
                     Start          = logTail.StartRecord,
                     Snapshot       = logTail.LatestSnapshot
                 };
@@ -195,44 +209,50 @@ namespace Znake.ControlPanel
             }
         }
 
-        private void OnRunnerExited(object sender, EventArgs e)
+        private void FinishRun(ProgressRecord current, ProgressRecord onDisk)
         {
-            if (InvokeRequired) { BeginInvoke(new Action(OnRunnerExitedOnUi)); return; }
-            OnRunnerExitedOnUi();
-        }
-
-        private void OnRunnerExitedOnUi()
-        {
-            statsTimer.Stop();
-            geometryTimer.Stop();
-            if (machine.State == RunStepState.Running)
+            int exitCode = runnerProcess.ExitCode;
+            runnerProcess.Dispose();
+            runnerProcess = null;
+            string status = current == null ? null : current.Status;
+            bool failed = IsOneOf(status, "failed", "error", "replay-failed", "replay-missing");
+            if (exitCode == 0 && IsOneOf(status, "complete", "extinct", "time-limit"))
             {
-                ProgressRecord final = String.IsNullOrEmpty(outputFolder) ? null
-                    : JsonFiles.Read<ProgressRecord>(Path.Combine(outputFolder, "progress.json"), false);
-                ClassifyAndFinalize(final);
-                if (machine.State == RunStepState.Running)
-                {
-                    // no terminal progress record — treat as stopped and still surface the summary
-                    machine.MarkStopped();
-                    FinalizeRun();
-                }
+                machine.MarkCompleted(String.Equals(status, "extinct", StringComparison.OrdinalIgnoreCase) ||
+                    current.Population == 0);
+                lblState.Text = "Complete";
             }
-            UpdateButtons();
-        }
-
-        private void FinalizeRun()
-        {
+            else if (runnerKilled || (exitCode == 0 &&
+                (String.Equals(status, "stopped", StringComparison.OrdinalIgnoreCase) || (stopWait.IsRunning && !failed))))
+            {
+                status = "stopped";
+                machine.MarkStopped();
+                lblState.Text = "Stopped";
+            }
+            else
+            {
+                machine.MarkFailed(failed ? "Runner reported " + status + "."
+                    : exitCode != 0 ? "Runner exited with code " + exitCode + "."
+                    : "Runner exited without a final progress record.");
+                status = "failed";
+                lblState.Text = "Failed";
+            }
+            stopWait.Reset();
             statsTimer.Stop();
             geometryTimer.Stop();
-            RecordRunOutcome();
+            if (current != null) OnGeometryTick(this, EventArgs.Empty);
+            try { File.Delete(stopFilePath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
             ShowSummaryBanner();
             UpdateButtons();
-        }
-
-        private void RecordRunOutcome()
-        {
-            if (!String.IsNullOrEmpty(outputFolder))
-                history.RecordStopped(outputFolder, settings.Setup.Seed);
+            if (current != null || machine.State == RunStepState.Stopped)
+            {
+                try { history.RecordOutcome(outputFolder, runSeed, runStartedUtc, status, onDisk); }
+                catch (IOException error) { lblState.Text = "History could not be saved: " + error.Message; }
+                catch (UnauthorizedAccessException error) { lblState.Text = "History could not be saved: " + error.Message; }
+            }
+            if (RunEnded != null) RunEnded(this, EventArgs.Empty);
         }
 
         // ── Summary Banner ───────────────────────────────────────────────────
@@ -247,32 +267,19 @@ namespace Znake.ControlPanel
                     ? "Run failed: " + machine.FailureMessage
                     : "Run stopped.";
             pnlSummary.Visible = true;
-            if (machine.CountdownActive)
-                StartCountdownUi();
-        }
-
-        private System.Threading.Timer countdownSystemTimer;
-
-        private void StartCountdownUi()
-        {
             UpdateCountdownLabel();
-            countdownSystemTimer = new System.Threading.Timer(OnCountdownSystemTick, null, 1000, 1000);
+            if (machine.CountdownActive) countdownTimer.Start();
         }
 
-        private void OnCountdownSystemTick(object state)
-        {
-            if (InvokeRequired) { BeginInvoke(new Action(TickCountdownOnUi)); return; }
-            TickCountdownOnUi();
-        }
-
-        private void TickCountdownOnUi()
+        private void OnCountdownTick(object sender, EventArgs e)
         {
             if (machine.TickCountdown())
             {
-                // countdown expired — auto-proceed
-                if (countdownSystemTimer != null) { countdownSystemTimer.Dispose(); countdownSystemTimer = null; }
-                lblCountdown.Visible = false;
+                countdownTimer.Stop();
+                UpdateCountdownLabel();
+                UpdateButtons();
                 if (ProceedToRender != null) ProceedToRender(this, EventArgs.Empty);
+                return;
             }
             UpdateCountdownLabel();
         }
@@ -295,9 +302,20 @@ namespace Znake.ControlPanel
         private void UpdateButtons()
         {
             btnStart.Enabled  = machine.CanStart;
-            btnStop.Enabled   = machine.CanStop;
-            btnResume.Enabled = machine.CanResume;
+            btnStop.Enabled   = machine.CanStop && !stopWait.IsRunning;
+            btnResume.Enabled = (machine.CanResume || machine.State == RunStepState.Failed) &&
+                outputFolder != null && File.Exists(Path.Combine(outputFolder, "world.json"));
             btnNewRun.Enabled = machine.CanNewRun;
+            btnProceed.Enabled = machine.CanRender;
+            btnStayOnRun.Enabled = machine.CountdownActive;
+        }
+
+        private void CancelCountdown()
+        {
+            machine.StayOnRun();
+            countdownTimer.Stop();
+            UpdateCountdownLabel();
+            UpdateButtons();
         }
 
         // ── Build UI ─────────────────────────────────────────────────────────
@@ -355,7 +373,8 @@ namespace Znake.ControlPanel
                 if (machine.State == RunStepState.Running) return;
                 machine.ResetToIdle();
                 pnlSummary.Visible = false;
-                UpdateButtons();
+                lblState.Text = "";
+                CancelCountdown();
             };
         }
 
@@ -370,15 +389,12 @@ namespace Znake.ControlPanel
 
             btnStayOnRun.Click += delegate(object s, EventArgs e)
             {
-                machine.StayOnRun();
-                if (countdownSystemTimer != null) { countdownSystemTimer.Dispose(); countdownSystemTimer = null; }
-                lblCountdown.Visible = false;
+                CancelCountdown();
             };
             btnProceed.Tag = "accent";
             btnProceed.Click += delegate(object s, EventArgs e)
             {
-                machine.StayOnRun();
-                if (countdownSystemTimer != null) { countdownSystemTimer.Dispose(); countdownSystemTimer = null; }
+                CancelCountdown();
                 if (ProceedToRender != null) ProceedToRender(this, EventArgs.Empty);
             };
         }
@@ -387,10 +403,15 @@ namespace Znake.ControlPanel
         {
             if (disposing)
             {
+                if (runnerProcess != null)
+                {
+                    RequestStop();
+                    runnerProcess.Dispose();
+                    runnerProcess = null;
+                }
                 statsTimer.Dispose();
                 geometryTimer.Dispose();
-                if (countdownSystemTimer != null) { countdownSystemTimer.Dispose(); countdownSystemTimer = null; }
-                if (runnerProcess != null) { try { runnerProcess.Dispose(); } catch (Exception) { } }
+                countdownTimer.Dispose();
             }
             base.Dispose(disposing);
         }

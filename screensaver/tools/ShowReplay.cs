@@ -94,7 +94,7 @@ namespace Znake.Replay
             string log = null, output = null, frames = null, backgroundOverride = null;
             string encoder = "auto";
             double hold = 1.0, fps = 12.5, speed = 1.0;
-            bool keepFrames = false, visionOverlay = false;
+            bool keepFrames = false, visionOverlay = false, gameTime = false;
 
             try
             {
@@ -109,6 +109,7 @@ namespace Znake.Replay
                         case "--hold": hold = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); break;
                         case "--fps": fps = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); break;
                         case "--speed": speed = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); break;
+                        case "--game-time": gameTime = true; break;
                         case "--encoder": encoder = Next(args, ref index).ToLowerInvariant(); break;
                         case "--vision": visionOverlay = true; break;
                         case "--keep-frames": keepFrames = true; break;
@@ -158,6 +159,23 @@ namespace Znake.Replay
                 return 1;
             }
 
+            long frameLimit = 0;
+            long[] sceneFrames = null;
+            if (gameTime)
+            {
+                double startSeconds = scenes[0].VisibleSeconds;
+                double elapsed = scenes[scenes.Count - 1].VisibleSeconds - startSeconds;
+                frameLimit = Math.Max(1L, (long)Math.Round(ComputeHold(elapsed, speed) * fps));
+                var timeline = scenes.Select(scene => new
+                    {
+                        Scene = scene,
+                        Frame = Math.Min(frameLimit - 1,
+                            (long)Math.Round(ComputeHold(scene.VisibleSeconds - startSeconds, speed) * fps))
+                    })
+                    .GroupBy(scene => scene.Frame).Select(atFrame => atFrame.Last()).ToList();
+                scenes = timeline.Select(scene => scene.Scene).ToList();
+                sceneFrames = timeline.Select(scene => scene.Frame).ToArray();
+            }
             double effectiveHold = ComputeHold(hold, speed);
             string backgroundPath = backgroundOverride != null
                 ? (backgroundOverride == "none" ? null : backgroundOverride)
@@ -174,7 +192,7 @@ namespace Znake.Replay
                     " speed " + speed.ToString("0.###", CultureInfo.InvariantCulture) + "x");
                 for (int index = 0; index < scenes.Count; index++)
                 {
-                    string path = Path.Combine(frames, "frame-" + index.ToString("D6", CultureInfo.InvariantCulture) + ".png");
+                    string path = FramePath(frames, index);
                     using (Bitmap frame = new Bitmap(background.Width, background.Height, PixelFormat.Format32bppArgb))
                     using (Graphics graphics = Graphics.FromImage(frame))
                     {
@@ -194,10 +212,16 @@ namespace Znake.Replay
                 {
                     for (int index = 0; index < scenes.Count; index++)
                     {
-                        writer.WriteLine("file '" + Path.Combine(frames, "frame-" + index.ToString("D6", CultureInfo.InvariantCulture) + ".png").Replace("'", "'\\''") + "'");
-                        writer.WriteLine("duration " + effectiveHold.ToString("0.######", CultureInfo.InvariantCulture));
+                        WriteConcatFrame(writer, FramePath(frames, index), gameTime);
+                        double duration = effectiveHold;
+                        if (gameTime)
+                        {
+                            long nextFrame = index + 1 < scenes.Count ? sceneFrames[index + 1] : frameLimit;
+                            duration = (nextFrame - sceneFrames[index]) / fps;
+                        }
+                        writer.WriteLine("duration " + duration.ToString("0.######", CultureInfo.InvariantCulture));
                     }
-                    writer.WriteLine("file '" + Path.Combine(frames, "frame-" + (scenes.Count - 1).ToString("D6", CultureInfo.InvariantCulture) + ".png").Replace("'", "'\\''") + "'");
+                    WriteConcatFrame(writer, FramePath(frames, scenes.Count - 1), gameTime);
                 }
 
                 string ffmpeg = FindFfmpeg();
@@ -209,11 +233,11 @@ namespace Znake.Replay
 
                 string selectedCodec = SelectCodec(ffmpeg, encoder);
                 Console.WriteLine("encoding with " + selectedCodec);
-                int encodeExit = RunFfmpegEncode(ffmpeg, list, fps, selectedCodec, output);
+                int encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, selectedCodec, output);
                 if (encodeExit != 0 && selectedCodec != "libx264")
                 {
                     Console.WriteLine("GPU encoder " + selectedCodec + " failed (exit " + encodeExit + "); falling back to libx264.");
-                    encodeExit = RunFfmpegEncode(ffmpeg, list, fps, "libx264", output);
+                    encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, "libx264", output);
                 }
                 if (encodeExit != 0) return encodeExit;
 
@@ -228,6 +252,18 @@ namespace Znake.Replay
                 }
             }
             return 0;
+        }
+
+        private static string FramePath(string folder, int index)
+        {
+            return Path.Combine(folder, "frame-" + index.ToString("D6", CultureInfo.InvariantCulture) + ".png");
+        }
+
+        private static void WriteConcatFrame(StreamWriter writer, string path, bool gameTime)
+        {
+            writer.WriteLine("file '" + path.Replace("'", "'\\''") + "'");
+            // The image demuxer's default 25 fps time base rounds short holds before the output fps filter.
+            if (gameTime) writer.WriteLine("option framerate 1000");
         }
 
         internal static double ComputeHold(double hold, double speed)
@@ -318,11 +354,12 @@ namespace Znake.Replay
             catch (Exception) { return false; }
         }
 
-        private static int RunFfmpegEncode(string ffmpeg, string list, double fps, string codec, string output)
+        private static int RunFfmpegEncode(string ffmpeg, string list, double fps, long frameLimit, string codec, string output)
         {
             string encoderArgs = String.Join(" ", BuildEncoderArgs(codec));
+            string limitArgs = frameLimit > 0 ? " -frames:v " + frameLimit.ToString(CultureInfo.InvariantCulture) : "";
             string arguments = "-y -f concat -safe 0 -i \"" + list + "\" -vf \"" + FormatFilter(fps) +
-                "\" " + encoderArgs + " -movflags +faststart \"" + output + "\"";
+                "\" " + encoderArgs + limitArgs + " -movflags +faststart \"" + output + "\"";
             var info = new ProcessStartInfo(ffmpeg, arguments)
             {
                 UseShellExecute = false,

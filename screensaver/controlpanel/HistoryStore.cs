@@ -27,6 +27,7 @@ namespace Znake.ControlPanel
         [DataMember(Name = "seed")] public uint Seed;
         [DataMember(Name = "startedUtc")] public string StartedUtc;
         [DataMember(Name = "status")] public string Status;
+        [DataMember(Name = "outcomeProgressUtc", EmitDefaultValue = false)] public string OutcomeProgressUtc;
         [DataMember(Name = "gameSeconds")] public double GameSeconds;
         [DataMember(Name = "totalGameSeconds")] public double TotalGameSeconds;
         [DataMember(Name = "moves")] public long Moves;
@@ -86,19 +87,16 @@ namespace Znake.ControlPanel
             WriteAll(entries);
         }
 
-        public void RecordStopped(string folder, uint seed)
+        public void RecordOutcome(string folder, uint seed, string startedUtc, string status, ProgressRecord progress)
         {
-            var entry = new HistoryEntry
+            RecordRun(new HistoryEntry
             {
                 Folder = folder,
                 Seed = seed,
-                StartedUtc = DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
-                Status = "stopped"
-            };
-            RefreshFromFolder(entry);
-            if (String.IsNullOrWhiteSpace(entry.Status) || entry.Status == "running" || entry.Status == "starting")
-                entry.Status = "stopped";
-            RecordRun(entry);
+                StartedUtc = startedUtc,
+                Status = status,
+                OutcomeProgressUtc = progress == null ? null : progress.UpdatedUtc ?? ""
+            });
         }
 
         public void RecordRender(string folder, RenderSidecar render)
@@ -140,6 +138,7 @@ namespace Znake.ControlPanel
                 entry.Seed = progress.Seed;
                 if (!String.IsNullOrEmpty(progress.StartedUtc)) entry.StartedUtc = progress.StartedUtc;
                 if (!String.IsNullOrEmpty(progress.Status) &&
+                    entry.OutcomeProgressUtc != (progress.UpdatedUtc ?? "") &&
                     !(entry.Status == "stopped" && (progress.Status == "running" || progress.Status == "starting")))
                     entry.Status = progress.Status;
                 entry.GameSeconds = progress.GameSeconds;

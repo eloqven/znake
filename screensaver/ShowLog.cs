@@ -42,12 +42,13 @@ namespace Znake
         internal string BackgroundPath { get { return Path.Combine(folder, "show.first-frame.png"); } }
         internal string LogPath { get { return Path.Combine(folder, "show.log.jsonl"); } }
 
-        internal static ShowLog Open(string folder, double snapshotSeconds = DefaultSnapshotSeconds)
+        internal static ShowLog Open(string folder, double snapshotSeconds = DefaultSnapshotSeconds,
+            bool appendCompletion = false)
         {
             Directory.CreateDirectory(folder);
             string path = Path.Combine(folder, "show.log.jsonl");
             bool startedNew = !File.Exists(path) || new FileInfo(path).Length == 0;
-            bool completeWritten = HasCompleteRecord(path);
+            bool completeWritten = !appendCompletion && HasCompleteRecord(path);
             var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
             var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
             return new ShowLog(folder, writer, startedNew, completeWritten, snapshotSeconds);

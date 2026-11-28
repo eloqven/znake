@@ -19,6 +19,7 @@ namespace Znake.Headless
     {
         [DataMember(Name = "show")] public string Show;
         [DataMember(Name = "status")] public string Status;
+        [DataMember(Name = "stopFile", EmitDefaultValue = false)] public string StopFile;
         [DataMember(Name = "startedUtc")] public string StartedUtc;
         [DataMember(Name = "updatedUtc")] public string UpdatedUtc;
         [DataMember(Name = "gameClockStart")] public string GameClockStart;
@@ -339,7 +340,7 @@ namespace Znake.Headless
                         }
 
                         double lastNight = 0;
-                        using (ShowLog log = ShowLog.Open(folder, snapshot))
+                        using (ShowLog log = ShowLog.Open(folder, snapshot, appendCompletion: resume && !world.ShowComplete))
                         {
                             if (!resume || log.StartedNew)
                             {
@@ -352,10 +353,11 @@ namespace Znake.Headless
                             store.Save(world, DateTime.UtcNow);
                             WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds, 0, seconds,
                                 totalSteps, steps, pace, rate, square, spawn, world, initial, savedSnakeId,
-                                seed, background, logPath, mp4, replayScript);
+                                seed, background, logPath, mp4, replayScript, stopFile);
                             AppendSeries(seriesPath, gameSeconds, 0, steps, world, initial, savedSnakeId);
                             WriteStatus(folder, state, 0, gameSeconds, seconds, world, cast, initial.Count, rate);
                             clock.Start();
+                            long startingSteps = steps;
                             double nextProgress = 0, nextStatus = 0;
 
                             while (!stopping)
@@ -371,7 +373,13 @@ namespace Znake.Headless
                                     break;
                                 }
 
-                                int chunk = pace > 0 ? 16 : 64;
+                                if (pace > 0 && !WaitForStep(clock, (steps - startingSteps + 1) * World.StepSeconds / pace, stopFile))
+                                {
+                                    stopping = true;
+                                    break;
+                                }
+
+                                int chunk = pace > 0 ? 1 : 64;
                                 for (int index = 0; index < chunk && steps < totalSteps; index++)
                                 {
                                     steps++;
@@ -396,7 +404,7 @@ namespace Znake.Headless
                                     store.Save(world, DateTime.UtcNow);
                                     WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds, wall,
                                         seconds, totalSteps, steps, pace, rate, square, spawn, world, initial,
-                                        savedSnakeId, seed, background, logPath, mp4, replayScript);
+                                        savedSnakeId, seed, background, logPath, mp4, replayScript, stopFile);
                                     AppendSeries(seriesPath, gameSeconds, wall, steps, world, initial, savedSnakeId);
                                     nextProgress = wall + progress;
                                 }
@@ -407,17 +415,7 @@ namespace Znake.Headless
                                     nextStatus = wall + statusEvery;
                                 }
 
-                                if (pace > 0)
-                                {
-                                    double target = steps / (12.5 * pace);
-                                    double ahead = target - clock.Elapsed.TotalSeconds;
-                                    if (ahead > 0.002)
-                                        Thread.Sleep((int)Math.Min(50, ahead * 1000));
-                                }
-                                else
-                                {
-                                    Thread.Sleep(0);
-                                }
+                                if (pace == 0) Thread.Sleep(0);
                             }
 
                             if (stopping) state = "stopped";
@@ -433,7 +431,7 @@ namespace Znake.Headless
                             store.Save(world, DateTime.UtcNow);
                             WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds, finalWall,
                                 seconds, totalSteps, steps, pace, rate, square, spawn, world, initial,
-                                savedSnakeId, seed, background, logPath, mp4, replayScript);
+                                savedSnakeId, seed, background, logPath, mp4, replayScript, stopFile);
                             AppendSeries(seriesPath, gameSeconds, finalWall, steps, world, initial, savedSnakeId);
                             WriteStatus(folder, state, finalWall, gameSeconds, seconds, world, cast,
                                 CountOriginal(world, initial), rate);
@@ -483,7 +481,7 @@ namespace Znake.Headless
                         WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds,
                             clock.Elapsed.TotalSeconds, seconds, totalSteps, steps, pace, rate,
                             square, spawn, world, initial, savedSnakeId, seed, background,
-                            logPath, mp4, replayScript);
+                            logPath, mp4, replayScript, stopFile);
                     }
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
@@ -495,6 +493,17 @@ namespace Znake.Headless
                 Console.CancelKeyPress -= cancelHandler;
             }
             return 0;
+        }
+
+        private static bool WaitForStep(Stopwatch clock, double targetSeconds, string stopFile)
+        {
+            while (!stopping && !StopFileExists(stopFile))
+            {
+                double remaining = targetSeconds - clock.Elapsed.TotalSeconds;
+                if (remaining <= 0) return true;
+                Thread.Sleep((int)Math.Min(50, Math.Ceiling(remaining * 1000)));
+            }
+            return false;
         }
 
         private static bool StopFileExists(string stopFile)
@@ -603,13 +612,14 @@ namespace Znake.Headless
             DateTimeOffset gameClockStart, double gameSeconds, double wallSeconds, double seconds,
             long totalSteps, long steps, double pace, double rate, int square, string spawn,
             World world, HashSet<long> initial, long? savedSnakeId, uint seed, string background,
-            string logPath, string mp4, string replayScript)
+            string logPath, string mp4, string replayScript, string stopFile)
         {
             double percent = Math.Min(100, Math.Max(0, gameSeconds / seconds * 100));
             var record = new ProgressRecord
             {
                 Show = Path.GetFileName(folder),
                 Status = state,
+                StopFile = stopFile,
                 StartedUtc = startedUtc,
                 UpdatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
                 GameClockStart = gameClockStart.ToString("o", CultureInfo.InvariantCulture),

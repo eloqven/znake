@@ -131,7 +131,8 @@ namespace Znake.Tests
 
         private static void CpuEncoderFallbackProducesValidMp4()
         {
-            if (Znake.Replay.Program.FindFfmpeg() == null) return;
+            string ffmpeg = Znake.Replay.Program.FindFfmpeg();
+            if (ffmpeg == null) return;
 
             string folder = Path.Combine(Path.GetTempPath(), "Znake-replay-test-" + Guid.NewGuid().ToString("N"));
             try
@@ -146,6 +147,9 @@ namespace Znake.Tests
                     log.Record(world, 1.0, true, 0);
                     world.ShowSeconds = 4;
                     world.ShowComplete = true;
+                    world.Fruits.Add(new Fruit(world.NewId(), world.Snakes[0], new Cell(0, 9), 60)
+                        { Tone = new Rgb(1, 0, 0) });
+                    world.Snakes.Clear();
                     log.Record(world, 1.0, true, 0);
                 }
 
@@ -170,7 +174,7 @@ namespace Znake.Tests
                 {
                     "--log", Path.Combine(folder, "show.log.jsonl"),
                     "--out", mp413x,
-                    "--hold", "2.6",
+                    "--game-time",
                     "--fps", "30",
                     "--speed", "13",
                     "--vision",
@@ -183,10 +187,33 @@ namespace Znake.Tests
                     "Successful replay cleans up its frames without modifying other files");
                 TestRunner.Check(code2 == 0 && File.Exists(mp413x) && new FileInfo(mp413x).Length > 0,
                     "30 fps 13x speed CPU render produces non-empty mp4");
+                CheckGameTimedVideo(ffmpeg, mp413x);
             }
             finally
             {
                 if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            }
+        }
+
+        private static void CheckGameTimedVideo(string ffmpeg, string mp4)
+        {
+            var info = new ProcessStartInfo(ffmpeg,
+                "-nostdin -v error -i \"" + mp4 + "\" -f rawvideo -pix_fmt rgb24 pipe:1")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+            };
+            using (var rgb = new MemoryStream())
+            using (Process process = Process.Start(info))
+            {
+                process.StandardOutput.BaseStream.CopyTo(rgb);
+                process.WaitForExit();
+                const int width = 160, height = 100;
+                TestRunner.Check(process.ExitCode == 0 && rgb.Length == 9 * width * height * 3,
+                    "Four seconds of game time at 13x and 30 fps encode nine frames");
+                int terminalFruitPixel = (8 * width * height + 95 * width + 5) * 3;
+                byte[] pixels = rgb.GetBuffer();
+                TestRunner.Check(pixels[terminalFruitPixel] > 150 && pixels[terminalFruitPixel + 1] < 75 &&
+                    pixels[terminalFruitPixel + 2] < 75, "The last encoded frame includes the terminal scene");
             }
         }
     }

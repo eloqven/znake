@@ -16,6 +16,9 @@ namespace Znake.Gpu
     {
         private const string Dll = "ZnakeGpuRuntime.dll";
 
+        internal const uint D3D11_BIND_SHADER_RESOURCE = 0x8;
+        internal const uint D3D11_BIND_UNORDERED_ACCESS = 0x80;
+
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int CreateDeviceDelegate([MarshalAs(UnmanagedType.LPWStr)] string adapterName,
             [Out] StringBuilder report, uint reportCapacity);
@@ -29,8 +32,9 @@ namespace Znake.Gpu
         private static extern void ReleaseDevice();
 
         [DllImport(Dll, EntryPoint = "ZnakeGpuCreateBuffer", ExactSpelling = true,
-            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int CreateBuffer(uint byteWidth, IntPtr initialData, out uint handle);
+            CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int CreateBuffer(uint byteWidth, IntPtr initialData, out uint handle,
+            [Out] StringBuilder report, uint reportCapacity, uint elementStride, uint bindFlags);
 
         [DllImport(Dll, EntryPoint = "ZnakeGpuDestroyBuffer", ExactSpelling = true,
             CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
@@ -55,10 +59,11 @@ namespace Znake.Gpu
 
         [DllImport(Dll, EntryPoint = "ZnakeGpuCreateComputeShader", ExactSpelling = true,
             CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
-        private static extern int CreateComputeShader(string source, string entry, string target, out uint handle);
+        private static extern int CreateComputeShader(string source, string entry, string target, out uint handle,
+            [MarshalAs(UnmanagedType.LPWStr)] [Out] StringBuilder report, uint reportCapacity);
 
         [DllImport(Dll, EntryPoint = "ZnakeGpuRunTurn", ExactSpelling = true,
-            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+            CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
         private static extern int NativeRunTurn(uint shaderHandle, uint snakeHandle, uint cellHandle,
             uint fieldRawHandle, uint fieldPrevHandle, uint snakeOutHandle, uint cellOutHandle,
             uint groupX, uint groupY, uint groupZ, out double computeMs, out double readbackMs,
@@ -88,10 +93,11 @@ namespace Znake.Gpu
                 DeviceId = device;
             }
 
-            internal GpuBuffer CreateGpuBuffer(byte[] initialData)
+            internal GpuBuffer CreateGpuBuffer(byte[] initialData, uint elementStride, uint bindFlags)
             {
                 if (disposed) throw new ObjectDisposedException("Device");
                 uint handle;
+                var report = new StringBuilder(1024);
                 IntPtr pinned = IntPtr.Zero;
                 try
                 {
@@ -100,8 +106,9 @@ namespace Znake.Gpu
                         pinned = Marshal.AllocHGlobal(initialData.Length);
                         Marshal.Copy(initialData, 0, pinned, initialData.Length);
                     }
-                    int result = CreateBuffer((uint)(initialData == null ? 1 : initialData.Length), pinned, out handle);
-                    if (result != 0) throw new InvalidOperationException("GPU buffer creation failed.");
+                    int result = CreateBuffer((uint)(initialData == null ? 1 : initialData.Length), pinned, out handle,
+                        report, (uint)report.Capacity, elementStride, bindFlags);
+                    if (result != 0) throw new InvalidOperationException("GPU buffer creation failed: " + report);
                     var buffer = new GpuBuffer(this, handle);
                     Buffers[handle] = buffer;
                     return buffer;
@@ -124,14 +131,15 @@ namespace Znake.Gpu
                 string source = File.ReadAllText(mathPath) + "\n" + File.ReadAllText(turnPath);
 
                 uint shaderHandle;
-                var report = new StringBuilder(2048);
-                int result = CreateComputeShader(source, "SimTurn", "cs_5_0", out shaderHandle);
-                if (result != 0) throw new InvalidOperationException("Compute shader compile failed: " + report);
+                var creport = new StringBuilder(2048);
+                int result = CreateComputeShader(source, "SimTurn", "cs_5_0", out shaderHandle,
+                    creport, (uint)creport.Capacity);
+                if (result != 0) throw new InvalidOperationException("Compute shader compile failed: " + creport);
 
                 result = NativeRunTurn(shaderHandle, snakeBuf.Handle, cellBuf.Handle, fieldRawBuf.Handle,
                     fieldPrevBuf.Handle, snakeOutBuf.Handle, cellOutBuf.Handle,
-                    groupX, groupY, groupZ, out computeMs, out readbackMs, report, (uint)report.Capacity);
-                if (result != 0) throw new InvalidOperationException("GPU turn dispatch failed: " + report);
+                    groupX, groupY, groupZ, out computeMs, out readbackMs, creport, (uint)creport.Capacity);
+                if (result != 0) throw new InvalidOperationException("GPU turn dispatch failed: " + creport);
             }
 
             internal void DestroyBuffer(uint handle)

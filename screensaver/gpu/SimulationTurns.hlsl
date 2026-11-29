@@ -8,7 +8,8 @@ static const Cell CellDirections[4] = { {1,0}, {0,1}, {-1,0}, {0,-1} };
 struct GpuSnake {
     uint  id;
     uint  resident;
-    uint  genes[42];
+    double genes[42];
+    double learned[42];
     uint  bodyCount;
     uint  bodyX[64];
     uint  bodyY[64];
@@ -40,10 +41,7 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     if (s >= snakeCount) return;
 
     GpuSnake snake = g_snakes[s];
-    GpuSnake o;
-    o.id = snake.id;
-    o.resident = snake.resident;
-    for (uint g = 0; g < 42u; ++g) o.genes[g] = snake.genes[g];
+    GpuSnake o = snake;
     o.bodyCount = snake.bodyCount;
     for (uint b = 0; b < 64u; ++b) { o.bodyX[b] = snake.bodyX[b]; o.bodyY[b] = snake.bodyY[b]; }
     o.heading = snake.heading;

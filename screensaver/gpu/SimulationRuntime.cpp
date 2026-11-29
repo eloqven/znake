@@ -19,6 +19,8 @@ constexpr UINT InvalidHandle = 0xFFFFFFFFu;
 struct BufferSlot {
     ComPtr<ID3D11Buffer> buffer;
     UINT byteWidth = 0;
+    UINT elementStride = 1;
+    UINT bindFlags = 0;
 };
 
 ComPtr<ID3D11Device> g_device;
@@ -69,12 +71,12 @@ D3D_FEATURE_LEVEL OpenDevice(IDXGIAdapter1* adapter) {
     return level;
 }
 
-ComPtr<ID3D11Buffer> CreateByteBuffer(ID3D11Device* device, UINT byteWidth, const void* initialData) {
+ComPtr<ID3D11Buffer> CreateByteBuffer(ID3D11Device* device, UINT byteWidth, UINT elementStride,
+    UINT bindFlags, const void* initialData) {
     if (byteWidth == 0) byteWidth = 1;
+    UINT misc = (elementStride > 1) ? D3D11_RESOURCE_MISC_BUFFER_STRUCTURED : 0;
     const D3D11_BUFFER_DESC desc{
-        byteWidth, D3D11_USAGE_DEFAULT,
-        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0,
-        D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 1
+        byteWidth, D3D11_USAGE_DEFAULT, bindFlags, 0, misc, elementStride
     };
     const D3D11_SUBRESOURCE_DATA data{ initialData, 0, 0 };
     ComPtr<ID3D11Buffer> buffer;
@@ -136,17 +138,17 @@ extern "C" __declspec(dllexport) void __cdecl ZnakeGpuReleaseDevice() {
 }
 
 extern "C" __declspec(dllexport) int __cdecl ZnakeGpuCreateBuffer(UINT byteWidth, const void* initialData,
-    UINT* handleOut) {
-    if (!handleOut) return 1;
+    UINT* handleOut, wchar_t* report, UINT reportCapacity, UINT elementStride, UINT bindFlags) {
+    if (!handleOut || !report || !reportCapacity) return 1;
     try {
         if (!g_device) throw std::runtime_error("The GPU device has not been created.");
         UINT handle = g_nextHandle++;
-        auto buffer = CreateByteBuffer(g_device.Get(), byteWidth, initialData);
-        g_buffers[handle] = { buffer, byteWidth };
+        auto buffer = CreateByteBuffer(g_device.Get(), byteWidth, elementStride, bindFlags, initialData);
+        g_buffers[handle] = { buffer, byteWidth, elementStride, bindFlags };
         *handleOut = handle;
         return 0;
     } catch (const std::exception& error) {
-        swprintf_s(g_report, 1024, L"%hs", error.what());
+        swprintf_s(report, reportCapacity, L"%hs", error.what());
         return 1;
     }
 }
@@ -244,8 +246,8 @@ ComPtr<ID3D11Query> Query(ID3D11Device* device, D3D11_QUERY type) {
 } // namespace
 
 extern "C" __declspec(dllexport) int __cdecl ZnakeGpuCreateComputeShader(const char* source,
-    const char* entry, const char* target, UINT* handleOut) {
-    if (!source || !entry || !target || !handleOut) return 1;
+    const char* entry, const char* target, UINT* handleOut, wchar_t* report, UINT reportCapacity) {
+    if (!source || !entry || !target || !handleOut || !report || !reportCapacity) return 1;
     try {
         if (!g_device) throw std::runtime_error("The GPU device has not been created.");
         ComPtr<ID3DBlob> bytecode, diagnostics;
@@ -254,9 +256,11 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuCreateComputeShader(const c
             &bytecode, &diagnostics);
         if (FAILED(hr)) {
             if (diagnostics) {
-                size_t need = 0;
-                mbstowcs_s(&need, g_report, 1024,
-                    static_cast<const char*>(diagnostics->GetBufferPointer()), _TRUNCATE);
+                swprintf_s(report, reportCapacity, L"%hs",
+                    static_cast<const char*>(diagnostics->GetBufferPointer()));
+            } else {
+                swprintf_s(report, reportCapacity, L"D3DCompile failed (HRESULT 0x%08lX)",
+                    static_cast<unsigned long>(hr));
             }
             throw std::runtime_error("Compute shader compilation failed.");
         }
@@ -283,34 +287,34 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
         if (!g_device || !g_context) throw std::runtime_error("The GPU device has not been created.");
         auto shaderIt = g_computeShaders.find(shaderHandle);
         if (shaderIt == g_computeShaders.end()) throw std::runtime_error("The compute shader handle is unknown.");
-        auto buf = [&](UINT h) -> ID3D11Buffer* {
+        auto slot = [&](UINT h) -> const BufferSlot& {
             auto it = g_buffers.find(h);
             if (it == g_buffers.end()) throw std::runtime_error("Unknown GPU buffer handle.");
-            return it->second.buffer.Get();
+            return it->second;
         };
+        auto buf = [&](UINT h) -> ID3D11Buffer* { return slot(h).buffer.Get(); };
 
-        ID3D11Buffer* srvs[4] = { buf(snakeHandle), buf(cellHandle), buf(fieldRawHandle), buf(fieldPrevHandle) };
+        UINT srvHandles[4] = { snakeHandle, cellHandle, fieldRawHandle, fieldPrevHandle };
         ID3D11ShaderResourceView* srvViews[4];
         for (int i = 0; i < 4; ++i) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC desc{}; desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-            desc.Buffer.NumElements = 1; // structured buffer: elements counted by stride 1
-            // StructuredBuffer SRV: use byte-width / 1 elements. Recreate view per bind is costly;
-            // instead create views lazily. Here we create simple SRVs.
-            ID3D11Buffer* b = srvs[i];
+            ID3D11Buffer* b = buf(srvHandles[i]);
             D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd);
-            desc.Buffer.NumElements = bd.ByteWidth; // stride-1 byte buffer
+            D3D11_SHADER_RESOURCE_VIEW_DESC desc{}; desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+            UINT stride = slot(srvHandles[i]).elementStride;
+            desc.Buffer.NumElements = (stride > 1 && bd.ByteWidth % stride == 0) ? bd.ByteWidth / stride : 1;
             ComPtr<ID3D11ShaderResourceView> view;
             Check(g_device->CreateShaderResourceView(b, &desc, &view), "SRV creation");
             srvViews[i] = view.Detach();
         }
 
-        ID3D11Buffer* uavs[2] = { buf(snakeOutHandle), buf(cellOutHandle) };
+        UINT uavHandles[2] = { snakeOutHandle, cellOutHandle };
         ID3D11UnorderedAccessView* uavViews[2];
         for (int i = 0; i < 2; ++i) {
-            ID3D11Buffer* b = uavs[i];
+            ID3D11Buffer* b = buf(uavHandles[i]);
             D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd);
             D3D11_UNORDERED_ACCESS_VIEW_DESC desc{}; desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-            desc.Buffer.NumElements = bd.ByteWidth;
+            UINT stride = slot(uavHandles[i]).elementStride;
+            desc.Buffer.NumElements = (stride > 1 && bd.ByteWidth % stride == 0) ? bd.ByteWidth / stride : 1;
             ComPtr<ID3D11UnorderedAccessView> view;
             Check(g_device->CreateUnorderedAccessView(b, &desc, &view), "UAV creation");
             uavViews[i] = view.Detach();

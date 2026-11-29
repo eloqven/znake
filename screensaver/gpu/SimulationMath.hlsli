@@ -76,9 +76,10 @@ double ZnakeFallProbabilityDouble(double exponent) {
 }
 
 // CPU fall = 1 - Math.Pow(0.9, exponent); used when double-double is not required.
-double ZnakeFallProbabilitySingle(double exponent) {
-    return 1.0 - pow(0.9, exponent);
-}
+// (Kept for reference; double-double is used for decisions.)
+// double ZnakeFallProbabilitySingle(double exponent) {
+//     return 1.0 - pow(0.9, exponent);
+// }
 
 // Gene expression (Znake.Genome.Express / Snake.EffectiveGene).
 // factor = max(0, 1 + Unit(night) * NightBoost); clamp to [0, ArithmeticHeadroom].

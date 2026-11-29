@@ -11,6 +11,7 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading;
+using Znake.Gpu;
 
 namespace Znake.Headless
 {
@@ -267,10 +268,10 @@ namespace Znake.Headless
                 bool success = SimulationProbe.Run(gpuAdapter ?? SimulationProbe.DefaultAdapter, out report);
                 (success ? Console.Out : Console.Error).WriteLine(report);
                 if (probeGpu) return success ? 0 : 1;
-                if (success) Console.Error.WriteLine(SimulationProbe.GpuUnavailable);
-                return 1;
+                if (!success) return 1;
+                // A successful probe clears the selected adapter for a complete GPU run below.
             }
-            if (gpuAdapter != null)
+            if (gpuAdapter != null && !probeGpu && simulationDevice != "gpu")
             {
                 Console.Error.WriteLine("--gpu-adapter requires --probe-gpu or --simulation-device gpu.");
                 return 2;
@@ -606,6 +607,43 @@ namespace Znake.Headless
                             long startingSteps = steps;
                             double nextProgress = 0, nextStatus = 0;
 
+                            GpuSimulation.Device gpuDevice = null;
+                            GpuSimulation.GpuBuffer snakeBuf = null, cellBuf = null, fieldRawBuf = null,
+                                fieldPrevBuf = null, snakeOutBuf = null, cellOutBuf = null;
+                            string shaderFolder = null;
+                            if (simulationDevice == "gpu")
+                            {
+                                try
+                                {
+                                    gpuDevice = new GpuSimulation.Device(gpuAdapter ?? SimulationProbe.DefaultAdapter);
+                                    shaderFolder = Path.GetFullPath(Path.Combine(
+                                        AppDomain.CurrentDomain.BaseDirectory, "..", "..", "screensaver", "gpu"));
+                                    int snakeStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuSnakeCs));
+                                    int cellStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuCellCs));
+                                    int snakeOutStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuSnakeOutCs));
+                                    int cellOutStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuCellOutCs));
+                                    int fieldCells = world.Width * world.Height;
+                                    snakeBuf = gpuDevice.CreateGpuBuffer(new byte[world.Snakes.Count * snakeStride],
+                                        (uint)snakeStride, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
+                                    cellBuf = gpuDevice.CreateGpuBuffer(new byte[fieldCells * cellStride],
+                                        (uint)cellStride, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
+                                    fieldRawBuf = gpuDevice.CreateGpuBuffer(new byte[fieldCells * 3 * 8],
+                                        8, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
+                                    fieldPrevBuf = gpuDevice.CreateGpuBuffer(new byte[fieldCells * 3 * 8],
+                                        8, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
+                                    snakeOutBuf = gpuDevice.CreateGpuBuffer(new byte[world.Snakes.Count * snakeOutStride],
+                                        (uint)snakeOutStride, GpuSimulation.D3D11_BIND_UNORDERED_ACCESS);
+                                    cellOutBuf = gpuDevice.CreateGpuBuffer(new byte[world.Snakes.Count * cellOutStride],
+                                        (uint)cellOutStride, GpuSimulation.D3D11_BIND_UNORDERED_ACCESS);
+                                }
+                                catch (Exception error)
+                                {
+                                    Console.Error.WriteLine("GPU init failed, falling back to CPU: " + error.Message);
+                                    simulationDevice = "cpu";
+                                    gpuDevice = null;
+                                }
+                            }
+
                             while (!stopping && state == "running")
                             {
                                 if (StopFileExists(stopFile))
@@ -636,6 +674,34 @@ namespace Znake.Headless
                                     world.Step(grid, lastNight, now, null, null);
                                     rate = world.ShowMoves / Math.Max(1e-9, gameSeconds);
                                     log.Record(world, rate, false, lastNight);
+                                    if (gpuDevice != null)
+                                    {
+                                        byte[] snakeBytes = GpuWorld.PackSnakes(world.Snakes);
+                                        byte[] fieldBytes = GpuWorld.PackField(grid);
+                                        byte[] cellBytes = GpuWorld.PackCells(world.Width, world.Height, world.Snakes);
+                                        snakeBuf.Write(snakeBytes);
+                                        cellBuf.Write(cellBytes);
+                                        fieldRawBuf.Write(fieldBytes);
+                                        fieldPrevBuf.Write(fieldBytes);
+                                        double computeMs, readbackMs;
+                                        gpuDevice.RunTurn(shaderFolder, snakeBuf, cellBuf, fieldRawBuf,
+                                            fieldPrevBuf, snakeOutBuf, cellOutBuf,
+                                            (uint)((world.Snakes.Count + 63) / 64), 1, 1,
+                                            out computeMs, out readbackMs);
+                                        double readbackUnused;
+                                        byte[] outBytes = snakeOutBuf.Read(out readbackUnused);
+                                        var gpuSnakes = new List<Snake>();
+                                        foreach (var s in world.Snakes)
+                                            gpuSnakes.Add(new Snake(s.Id, s.IsResident, s.Genes, s.Skin,
+                                                new List<Cell>(s.Body), s.Heading));
+                                        GpuWorld.UnpackSnakesOut(outBytes, gpuSnakes);
+                                        int gpuMismatch = 0;
+                                        foreach (var gs in gpuSnakes)
+                                            if (gs.Body.Count > 0 && !world.Contains(gs.Body[0])) gpuMismatch++;
+                                        if (gpuMismatch > 0)
+                                            Console.Error.WriteLine("GPU turn: " + gpuMismatch +
+                                                " snake head(s) out of bounds at tick " + world.Ticks);
+                                    }
                                     if (world.ShowComplete)
                                     {
                                         state = world.IsExtinct ? "extinct" : "complete";

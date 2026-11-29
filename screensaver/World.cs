@@ -728,7 +728,7 @@ namespace Znake
             return NextLayerOrder++;
         }
 
-        private void EnsureLayers()
+        internal void EnsureLayers()
         {
             if (NextLayerOrder > 0) return;
             NextLayerOrder = 1;

@@ -38,6 +38,15 @@ Build with `-Headless` and `-Replay`, then run with FFmpeg on `PATH`.
 
 This mode defaults to 987 random starts, eight-pixel squares, and seed `20261127`. It records each step and streams a 1080p, 12.5 fps replay at game speed once the population reaches zero. Use Ctrl+C to save and stop early.
 
+## GPU diagnostics
+
+Build the native bridge with `screensaver/gpu/build.ps1` and the runner with `screensaver/build.ps1 -Headless`. The board check compares layer counts and head layers against the CPU using a committed checkpoint. Full gameplay runs on the CPU.
+
+```powershell
+.\screensaver\out\ZnakeHeadless.exe --probe-gpu
+.\screensaver\out\ZnakeHeadless.exe --probe-gpu --verify-board .\extinction-run
+```
+
 ## Verify
 
 ```powershell

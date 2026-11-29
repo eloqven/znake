@@ -172,7 +172,7 @@ namespace Znake.Headless
             uint seed = 20261127;
             bool replay = true, resume = false, validateOnly = false, untilExtinction = false;
             bool probeGpu = false;
-            string gpuAdapter = null, simulationDevice = "cpu";
+            string gpuAdapter = null, simulationDevice = "cpu", verifyBoardFolder = null;
             bool secondsSet = false, castSet = false, squareSet = false, spawnSet = false;
             bool browserBerryAi = false, noWrap = false, preferBerryColors = false, lifelongBond = false;
             bool fallingDamage = false, flashFallLanding = false;
@@ -211,6 +211,7 @@ namespace Znake.Headless
                         case "--validate-only": validateOnly = true; break;
                         case "--probe-gpu": probeGpu = true; break;
                         case "--gpu-adapter": gpuAdapter = Next(args, ref index); break;
+                        case "--verify-board": verifyBoardFolder = Next(args, ref index); break;
                         case "--simulation-device": simulationDevice = Next(args, ref index).ToLowerInvariant(); break;
                         case "--no-replay": replay = false; break;
                         default:
@@ -234,6 +235,29 @@ namespace Znake.Headless
             {
                 Console.Error.WriteLine("--probe-gpu is a diagnostic and cannot be combined with a GPU simulation request.");
                 return 2;
+            }
+            if (verifyBoardFolder != null)
+            {
+                if (!probeGpu)
+                {
+                    Console.Error.WriteLine("--verify-board requires --probe-gpu.");
+                    return 2;
+                }
+                try
+                {
+                    Console.WriteLine(SimulationBoard.VerifyCheckpoint(gpuAdapter ?? SimulationProbe.DefaultAdapter, verifyBoardFolder));
+                    return 0;
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    Console.Error.WriteLine("Rebuild the GPU bridge with screensaver/gpu/build.ps1 to verify board layers.");
+                    return 1;
+                }
+                catch (Exception error)
+                {
+                    Console.Error.WriteLine(error.Message);
+                    return 1;
+                }
             }
             if (probeGpu || simulationDevice == "gpu")
             {

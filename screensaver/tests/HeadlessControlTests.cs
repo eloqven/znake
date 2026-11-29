@@ -38,6 +38,10 @@ namespace Znake.Tests
                 "Znake missing adapter fixture", "--folder", folder });
             TestRunner.Check(invalid == 2 && gpu != 0 && !Directory.Exists(folder),
                 "Invalid and unavailable simulation devices leave the destination untouched");
+            int withoutProbe = Znake.Headless.Program.Run(new[] { "--verify-board", folder, "--folder", folder });
+            int missingBoard = Znake.Headless.Program.Run(new[] { "--probe-gpu", "--verify-board", folder });
+            TestRunner.Check(withoutProbe == 2 && missingBoard == 1 && !Directory.Exists(folder),
+                "Board verification requires the hardware probe and an existing checkpoint");
         }
 
         private static void BrowserBerryOptionsSurviveResume()

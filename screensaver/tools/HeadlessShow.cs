@@ -609,7 +609,8 @@ namespace Znake.Headless
 
                             GpuSimulation.Device gpuDevice = null;
                             GpuSimulation.GpuBuffer snakeBuf = null, cellBuf = null, fieldRawBuf = null,
-                                fieldPrevBuf = null, snakeOutBuf = null, cellOutBuf = null;
+                                fieldPrevBuf = null, fruitBuf = null, snakeOutBuf = null,
+                                cellOutBuf = null, fruitOutBuf = null;
                             string shaderFolder = null;
                             if (simulationDevice == "gpu")
                             {
@@ -622,6 +623,8 @@ namespace Znake.Headless
                                     int cellStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuCellCs));
                                     int snakeOutStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuSnakeOutCs));
                                     int cellOutStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuCellOutCs));
+                                    int fruitStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuFruitCs));
+                                    int fruitOutStride = System.Runtime.InteropServices.Marshal.SizeOf(typeof(GpuFruitOutCs));
                                     int fieldCells = world.Width * world.Height;
                                     snakeBuf = gpuDevice.CreateGpuBuffer(new byte[world.Snakes.Count * snakeStride],
                                         (uint)snakeStride, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
@@ -631,10 +634,14 @@ namespace Znake.Headless
                                         8, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
                                     fieldPrevBuf = gpuDevice.CreateGpuBuffer(new byte[fieldCells * 3 * 8],
                                         8, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
+                                    fruitBuf = gpuDevice.CreateGpuBuffer(new byte[Math.Max(1, world.Fruits.Count) * fruitStride],
+                                        (uint)fruitStride, GpuSimulation.D3D11_BIND_SHADER_RESOURCE);
                                     snakeOutBuf = gpuDevice.CreateGpuBuffer(new byte[world.Snakes.Count * snakeOutStride],
                                         (uint)snakeOutStride, GpuSimulation.D3D11_BIND_UNORDERED_ACCESS);
                                     cellOutBuf = gpuDevice.CreateGpuBuffer(new byte[world.Snakes.Count * cellOutStride],
                                         (uint)cellOutStride, GpuSimulation.D3D11_BIND_UNORDERED_ACCESS);
+                                    fruitOutBuf = gpuDevice.CreateGpuBuffer(new byte[world.Snakes.Count * fruitOutStride],
+                                        (uint)fruitOutStride, GpuSimulation.D3D11_BIND_UNORDERED_ACCESS);
                                 }
                                 catch (Exception error)
                                 {
@@ -679,22 +686,31 @@ namespace Znake.Headless
                                         byte[] snakeBytes = GpuWorld.PackSnakes(world.Snakes);
                                         byte[] fieldBytes = GpuWorld.PackField(grid);
                                         byte[] cellBytes = GpuWorld.PackCells(world.Width, world.Height, world.Snakes);
+                                        byte[] fruitBytes = GpuWorld.PackFruits(world.Fruits);
                                         snakeBuf.Write(snakeBytes);
                                         cellBuf.Write(cellBytes);
                                         fieldRawBuf.Write(fieldBytes);
                                         fieldPrevBuf.Write(fieldBytes);
+                                        fruitBuf.Write(fruitBytes);
                                         double computeMs, readbackMs;
                                         gpuDevice.RunTurn(shaderFolder, snakeBuf, cellBuf, fieldRawBuf,
-                                            fieldPrevBuf, snakeOutBuf, cellOutBuf,
+                                            fieldPrevBuf, fruitBuf, snakeOutBuf, cellOutBuf, fruitOutBuf,
                                             (uint)((world.Snakes.Count + 63) / 64), 1, 1,
                                             out computeMs, out readbackMs);
                                         double readbackUnused;
                                         byte[] outBytes = snakeOutBuf.Read(out readbackUnused);
+                                        byte[] fruitOutBytes = fruitOutBuf.Read(out readbackUnused);
                                         var gpuSnakes = new List<Snake>();
                                         foreach (var s in world.Snakes)
                                             gpuSnakes.Add(new Snake(s.Id, s.IsResident, s.Genes, s.Skin,
                                                 new List<Cell>(s.Body), s.Heading));
                                         GpuWorld.UnpackSnakesOut(outBytes, gpuSnakes);
+                                        var eatenIndices = new List<uint>();
+                                        GpuWorld.UnpackFruitOut(fruitOutBytes, world.Fruits, eatenIndices);
+                                        // Remove fruits the GPU reported as eaten (reverse order for safe removal).
+                                        eatenIndices.Sort();
+                                        for (int i = eatenIndices.Count - 1; i >= 0; --i)
+                                            world.Fruits.RemoveAt((int)eatenIndices[i]);
                                         int gpuMismatch = 0;
                                         foreach (var gs in gpuSnakes)
                                             if (gs.Body.Count > 0 && !world.Contains(gs.Body[0])) gpuMismatch++;

@@ -1,9 +1,25 @@
 // SimulationTurns.hlsl — ordered per-snake movement turn for the Znake GPU simulation.
 // Port of Snake.Advance / MoveAndSample (CPU World.Advance inner loop) to D3D11 compute.
+// This increment: steering (ChooseHeading) + movement + fruit consumption.
 // SimulationMath.hlsli is prepended by the host before compilation.
 
 struct Cell { int x, y; };
 static const Cell CellDirections[4] = { {1,0}, {0,1}, {-1,0}, {0,-1} };
+
+struct GpuFruit {
+    uint  id;
+    uint  posX, posY;
+    double toneR, toneG, toneB;
+    double remaining;
+    uint  vineId;
+};
+
+struct GpuCell {
+    uint  occupantSnakeId;
+    uint  layerOrderLow;
+    uint  layerOrderHigh;
+    uint  segmentCount;
+};
 
 struct GpuSnake {
     uint  id;
@@ -24,16 +40,68 @@ struct GpuSnake {
     double skinR, skinG, skinB;
 };
 
+struct GpuSnakeOut {
+    uint  id;
+    uint  resident;
+    double genes[42];
+    double learned[42];
+    uint  bodyCount;
+    uint  bodyX[64];
+    uint  bodyY[64];
+    uint  heading;
+    double energy;
+    double stress;
+    double speed;
+    double motion;
+    double sprintRemaining;
+    uint  moves;
+    uint  pendingGrowth;
+    double skinR, skinG, skinB;
+    uint  ateFruitId;        // 0 = none; 1-based fruit index+1
+    uint  ateFruit;          // 1 if this snake ate a fruit this turn
+};
+
+struct GpuCellOut {
+    uint cellIndex;
+    uint occupantSnakeId;
+    uint layerOrderLow, layerOrderHigh;
+    uint segmentCount;
+};
+
+struct GpuFruitOut {
+    uint  fruitId;
+    uint  eaten;             // 1 if consumed this turn
+};
+
 cbuffer TurnParams : register(b0) {
     uint cellCount;
     uint snakeCount;
     uint width, height;
     double night;
     uint randomState;
+    uint fruitCount;
 };
 
 StructuredBuffer<GpuSnake>   g_snakes   : register(t0);
-RWStructuredBuffer<GpuSnake> g_snakeOut : register(u0);
+StructuredBuffer<GpuCell>    g_cells    : register(t1);
+StructuredBuffer<double>     g_fieldRaw : register(t2);   // width*height*3 (R,G,B per cell)
+StructuredBuffer<double>     g_fieldPrev: register(t3);
+StructuredBuffer<GpuFruit>   g_fruits   : register(t4);
+RWStructuredBuffer<GpuSnakeOut>  g_snakeOut : register(u0);
+RWStructuredBuffer<GpuCellOut>   g_cellOut  : register(u1);
+RWStructuredBuffer<GpuFruitOut>  g_fruitOut : register(u2);
+
+// Manhattan distance on the grid.
+static int GridDist(int x1, int y1, int x2, int y2) {
+    return abs(x1 - x2) + abs(y1 - y2);
+}
+
+// Oklab-ish distance is too heavy for this increment; use RGB Euclidean distance
+// clamped — good enough for steering toward/away from fruit.
+static double RgbDist(double r1, double g1, double b1, double r2, double g2, double b2) {
+    double dr = r1 - r2, dg = g1 - g2, db = b1 - b2;
+    return dr*dr + dg*dg + db*db;
+}
 
 [numthreads(64, 1, 1)]
 void SimTurn(uint3 id : SV_DispatchThreadID) {
@@ -41,8 +109,12 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     if (s >= snakeCount) return;
 
     GpuSnake snake = g_snakes[s];
-    GpuSnake o = snake;
+    GpuSnakeOut o;
+    o.id = snake.id;
+    o.resident = snake.resident;
+    for (uint g = 0; g < 42u; ++g) { o.genes[g] = snake.genes[g]; o.learned[g] = snake.learned[g]; }
     o.bodyCount = snake.bodyCount;
+    [unroll]
     for (uint b = 0; b < 64u; ++b) { o.bodyX[b] = snake.bodyX[b]; o.bodyY[b] = snake.bodyY[b]; }
     o.heading = snake.heading;
     o.energy = snake.energy;
@@ -50,19 +122,161 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     o.speed = snake.speed;
     o.motion = snake.motion;
     o.sprintRemaining = snake.sprintRemaining;
-    o.moves = snake.moves + 1u;
+    o.moves = snake.moves;
     o.pendingGrowth = snake.pendingGrowth;
     o.skinR = snake.skinR; o.skinG = snake.skinG; o.skinB = snake.skinB;
+    o.ateFruitId = 0u;
+    o.ateFruit = 0u;
 
-    // One motion unit of ordered movement (head insert, tail drop).
+    ZnakeRng rng = ZnakeRngCreate(randomState + s * 7919u + 1u); // per-snake stream
+
+    // ---- Steering (ChooseHeading port) ----
     Cell head = { (int)snake.bodyX[0], (int)snake.bodyY[0] };
-    int next = (int)snake.heading;
-    Cell dest = { head.x + CellDirections[next].x, head.y + CellDirections[next].y };
+    int heading = (int)snake.heading;
+    int opposite = (int)((heading + 2u) % 4u);
+
+    // Nearest fruit within vision radius.
+    double visionRadius = snake.genes[37]; // Gene.VisionRadius
+    int bestFruitIdx = -1;
+    int bestFruitDist = 2147483647;
+    for (uint f = 0; f < fruitCount; ++f) {
+        GpuFruit fr = g_fruits[f];
+        int d = GridDist(head.x, head.y, (int)fr.posX, (int)fr.posY);
+        if (d <= (int)visionRadius && d < bestFruitDist) {
+            bestFruitDist = d;
+            bestFruitIdx = (int)f;
+        }
+    }
+    bool sawFruit = (bestFruitIdx >= 0);
+    if (sawFruit) {
+        // activate VisionRadius gene (carried; no side effect needed here)
+    }
+
+    int selected = -1;
+    double bestScore = -3.402823466e+38F; // -FLT_MAX
+    double bestWithoutFlicker = bestScore;
+    int withoutFlicker = -1;
+    bool hasFreeDirection = false;
+
+    for (int candidate = 0; candidate < 4; ++candidate) {
+        if (candidate == opposite) continue;
+        Cell next = CellDirections[candidate];
+        Cell dest = { head.x + next.x, head.y + next.y };
+        bool inside = (dest.x >= 0 && dest.x < (int)width && dest.y >= 0 && dest.y < (int)height);
+        if (!inside) continue;
+
+        // Occupancy: cell already has a segment -> skip (ordered resolution deferred to host).
+        uint ci = (uint)(dest.y * width + dest.x);
+        GpuCell cell = g_cells[ci];
+        bool occupied = (cell.segmentCount > 0u);
+        if (occupied) continue;
+
+        double jitter = ZnakeRngBetween(rng, -0.14, 0.14);
+
+        // Color distance to destination cell.
+        double color = 0.46;
+        int idx = (dest.y * width + dest.x) * 3;
+        if (idx >= 0 && idx + 2 < (int)(cellCount * 3)) {
+            double fr = g_fieldRaw[idx];
+            double fg = g_fieldRaw[idx + 1];
+            double fb = g_fieldRaw[idx + 2];
+            color = RgbDist(snake.skinR, snake.skinG, snake.skinB, fr, fg, fb);
+        }
+        double baseScore = -color + (candidate == heading ? 0.07 : 0.0) + jitter;
+
+        if (sawFruit && bestFruitIdx >= 0) {
+            GpuFruit fr = g_fruits[(uint)bestFruitIdx];
+            baseScore += 13.0 * ((double)GridDist(head.x, head.y, (int)fr.posX, (int)fr.posY)
+                                - (double)GridDist(dest.x, dest.y, (int)fr.posX, (int)fr.posY));
+        }
+
+        // Jump / layer penalty (landing layer 0 -> no penalty in this increment).
+        double jumpHeight = 0.0;
+        baseScore -= 4.0 + 2.0 * jumpHeight;
+
+        if (!occupied) hasFreeDirection = true;
+
+        double flicker = 0.0; // field flicker deferred (needs previous frame)
+        double score = baseScore + flicker;
+
+        if (baseScore > bestWithoutFlicker) { bestWithoutFlicker = baseScore; withoutFlicker = candidate; }
+        if (score > bestScore) { bestScore = score; selected = candidate; }
+    }
+
+    // canReverse (MovementDrive) + !hasFreeDirection -> reverse.
+    bool canReverse = false; // MovementDrive gene gating deferred
+    if (canReverse && !hasFreeDirection) {
+        Cell rear = { head.x + CellDirections[opposite].x, head.y + CellDirections[opposite].y };
+        bool rearInside = (rear.x >= 0 && rear.x < (int)width && rear.y >= 0 && rear.y < (int)height);
+        bool rearOccupied = false;
+        if (rearInside) {
+            uint rci = (uint)(rear.y * width + rear.x);
+            GpuCell rcell = g_cells[rci];
+            rearOccupied = (rcell.segmentCount > 0u);
+        }
+        if (rearInside && !rearOccupied) {
+            selected = opposite;
+        }
+    }
+
+    // ---- Movement ----
+    int nextHeading = (selected >= 0) ? selected : heading;
+    Cell step = CellDirections[nextHeading];
+    Cell dest = { head.x + step.x, head.y + step.y };
     bool ok = (dest.x >= 0 && dest.x < (int)width && dest.y >= 0 && dest.y < (int)height);
 
-    if (ok && o.pendingGrowth == 0u && o.bodyCount > 1u) {
-        o.bodyCount--;
+    o.heading = (uint)nextHeading;
+    o.moves = snake.moves + 1u;
+
+    if (ok) {
+        // insert head, shift body
+        [unroll]
+        for (int b = 63; b > 0; --b) { o.bodyX[b] = o.bodyX[b - 1]; o.bodyY[b] = o.bodyY[b - 1]; }
+        o.bodyX[0] = (uint)dest.x; o.bodyY[0] = (uint)dest.y;
+        if (o.pendingGrowth == 0u && o.bodyCount > 1u) {
+            o.bodyCount--;
+        }
+        o.pendingGrowth = 0u;
+
+        // Fruit consumption at head cell.
+        o.ateFruitId = 0u;
+        o.ateFruit = 0u;
+        if (sawFruit && bestFruitIdx >= 0 && bestFruitDist == 0) {
+            // head landed on the nearest fruit cell
+            GpuFruit fr = g_fruits[(uint)bestFruitIdx];
+            o.ateFruitId = (uint)(bestFruitIdx + 1u); // 1-based index+1
+            o.ateFruit = 1u;
+            o.energy += 1.0; // placeholder energy award; full port later
+        }
+    } else {
+        // no valid move: keep body, advance moves only
+        [unroll]
+        for (int b = 0; b < (int)snake.bodyCount && b < 64; ++b) { o.bodyX[b] = snake.bodyX[b]; o.bodyY[b] = snake.bodyY[b]; }
+        o.bodyCount = snake.bodyCount;
+        o.ateFruitId = 0u; o.ateFruit = 0u;
     }
 
     g_snakeOut[s] = o;
+
+    // Cell output for the head cell.
+    if (ok) {
+        GpuCellOut co;
+        co.cellIndex = (uint)(dest.y * width + dest.x);
+        co.occupantSnakeId = s + 1u;
+        co.layerOrderLow = 1u; co.layerOrderHigh = 0u;
+        co.segmentCount = 1u;
+        g_cellOut[s] = co;
+    }
+
+    // Fruit output: mark consumed fruit.
+    if (o.ateFruit != 0u && o.ateFruitId != 0u) {
+        GpuFruitOut fo;
+        fo.fruitId = o.ateFruitId - 1u; // back to 0-based
+        fo.eaten = 1u;
+        g_fruitOut[s] = fo;
+    } else {
+        GpuFruitOut fo;
+        fo.fruitId = 0u; fo.eaten = 0u;
+        g_fruitOut[s] = fo;
+    }
 }

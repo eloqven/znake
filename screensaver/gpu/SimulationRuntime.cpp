@@ -74,14 +74,25 @@ D3D_FEATURE_LEVEL OpenDevice(IDXGIAdapter1* adapter) {
 ComPtr<ID3D11Buffer> CreateByteBuffer(ID3D11Device* device, UINT byteWidth, UINT elementStride,
     UINT bindFlags, const void* initialData) {
     if (byteWidth == 0) byteWidth = 1;
-    UINT misc = (elementStride > 1) ? D3D11_RESOURCE_MISC_BUFFER_STRUCTURED : 0;
-    const D3D11_BUFFER_DESC desc{
-        byteWidth, D3D11_USAGE_DEFAULT, bindFlags, 0, misc, elementStride
+    auto tryCreate = [&](UINT misc, UINT stride) -> ComPtr<ID3D11Buffer> {
+        const D3D11_BUFFER_DESC desc{
+            byteWidth, D3D11_USAGE_DEFAULT, bindFlags, 0, misc, stride
+        };
+        const D3D11_SUBRESOURCE_DATA data{ initialData, 0, 0 };
+        ComPtr<ID3D11Buffer> buffer;
+        HRESULT hr = device->CreateBuffer(&desc, initialData ? &data : nullptr, &buffer);
+        if (SUCCEEDED(hr)) return buffer;
+        throw std::runtime_error("GPU byte buffer allocation failed.");
     };
-    const D3D11_SUBRESOURCE_DATA data{ initialData, 0, 0 };
-    ComPtr<ID3D11Buffer> buffer;
-    Check(device->CreateBuffer(&desc, initialData ? &data : nullptr, &buffer), "GPU byte buffer allocation");
-    return buffer;
+    try {
+        if (elementStride > 1) {
+            return tryCreate(D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, elementStride);
+        }
+        return tryCreate(0, 1);
+    } catch (const std::exception&) {
+        // Fall back to a plain byte buffer if the structured layout is not accepted.
+        return tryCreate(0, 1);
+    }
 }
 
 ComPtr<ID3D11Buffer> CreateStagingBuffer(ID3D11Device* device, UINT byteWidth) {
@@ -279,7 +290,8 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuCreateComputeShader(const c
 
 extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
     UINT snakeHandle, UINT cellHandle, UINT fieldRawHandle, UINT fieldPrevHandle,
-    UINT snakeOutHandle, UINT cellOutHandle,
+    UINT fruitHandle,
+    UINT snakeOutHandle, UINT cellOutHandle, UINT fruitOutHandle,
     UINT groupX, UINT groupY, UINT groupZ,
     double* computeMs, double* readbackMs, wchar_t* report, UINT reportCap) {
     if (!report || !reportCap) return 1;
@@ -294,9 +306,9 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
         };
         auto buf = [&](UINT h) -> ID3D11Buffer* { return slot(h).buffer.Get(); };
 
-        UINT srvHandles[4] = { snakeHandle, cellHandle, fieldRawHandle, fieldPrevHandle };
-        ID3D11ShaderResourceView* srvViews[4];
-        for (int i = 0; i < 4; ++i) {
+        UINT srvHandles[5] = { snakeHandle, cellHandle, fieldRawHandle, fieldPrevHandle, fruitHandle };
+        ID3D11ShaderResourceView* srvViews[5];
+        for (int i = 0; i < 5; ++i) {
             ID3D11Buffer* b = buf(srvHandles[i]);
             D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd);
             D3D11_SHADER_RESOURCE_VIEW_DESC desc{}; desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
@@ -307,9 +319,9 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
             srvViews[i] = view.Detach();
         }
 
-        UINT uavHandles[2] = { snakeOutHandle, cellOutHandle };
-        ID3D11UnorderedAccessView* uavViews[2];
-        for (int i = 0; i < 2; ++i) {
+        UINT uavHandles[3] = { snakeOutHandle, cellOutHandle, fruitOutHandle };
+        ID3D11UnorderedAccessView* uavViews[3];
+        for (int i = 0; i < 3; ++i) {
             ID3D11Buffer* b = buf(uavHandles[i]);
             D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd);
             D3D11_UNORDERED_ACCESS_VIEW_DESC desc{}; desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
@@ -321,8 +333,8 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
         }
 
         g_context->CSSetShader(shaderIt->second.Get(), nullptr, 0);
-        g_context->CSSetShaderResources(0, 4, srvViews);
-        g_context->CSSetUnorderedAccessViews(0, 2, uavViews, nullptr);
+        g_context->CSSetShaderResources(0, 5, srvViews);
+        g_context->CSSetUnorderedAccessViews(0, 3, uavViews, nullptr);
 
         auto disjoint = Query(g_device.Get(), D3D11_QUERY_TIMESTAMP_DISJOINT);
         auto start = Query(g_device.Get(), D3D11_QUERY_TIMESTAMP);
@@ -333,25 +345,27 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
         g_context->End(end.Get());
         g_context->End(disjoint.Get());
 
-        ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
-        ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
-        g_context->CSSetShaderResources(0, 4, nullSrvs);
-        g_context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+        ID3D11ShaderResourceView* nullSrvs[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+        ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
+        g_context->CSSetShaderResources(0, 5, nullSrvs);
+        g_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
         g_context->CSSetShader(nullptr, nullptr, 0);
-        for (int i = 0; i < 4; ++i) if (srvViews[i]) srvViews[i]->Release();
-        for (int i = 0; i < 2; ++i) if (uavViews[i]) uavViews[i]->Release();
+        for (int i = 0; i < 5; ++i) if (srvViews[i]) srvViews[i]->Release();
+        for (int i = 0; i < 3; ++i) if (uavViews[i]) uavViews[i]->Release();
 
         if (computeMs) *computeMs = ComputeMilliseconds(g_context.Get(), disjoint.Get(), start.Get(), end.Get());
 
-        // Read back snakeOut and cellOut (host explicitly ZnakeGpuReadBuffer's them later;
+        // Read back snakeOut, cellOut, fruitOut (host explicitly ZnakeGpuReadBuffer's them later;
         // here we just touch them to confirm residency and report timing).
-        UINT snakeByteWidth = 0, cellByteWidth = 0;
+        UINT snakeByteWidth = 0, cellByteWidth = 0, fruitByteWidth = 0;
         if (ZnakeGpuBufferByteWidth(snakeOutHandle, &snakeByteWidth) != 0) throw std::runtime_error("snakeOut width");
         if (ZnakeGpuBufferByteWidth(cellOutHandle, &cellByteWidth) != 0) throw std::runtime_error("cellOut width");
-        std::vector<uint8_t> snakeData(snakeByteWidth), cellData(cellByteWidth);
+        if (ZnakeGpuBufferByteWidth(fruitOutHandle, &fruitByteWidth) != 0) throw std::runtime_error("fruitOut width");
+        std::vector<uint8_t> snakeData(snakeByteWidth), cellData(cellByteWidth), fruitData(fruitByteWidth);
         double r1 = ReadbackMs(g_device.Get(), g_context.Get(), buf(snakeOutHandle), snakeData.data());
         double r2 = ReadbackMs(g_device.Get(), g_context.Get(), buf(cellOutHandle), cellData.data());
-        if (readbackMs) *readbackMs = r1 + r2;
+        double r3 = ReadbackMs(g_device.Get(), g_context.Get(), buf(fruitOutHandle), fruitData.data());
+        if (readbackMs) *readbackMs = r1 + r2 + r3;
 
         Check(g_device->GetDeviceRemovedReason(), "GPU health check");
         return 0;

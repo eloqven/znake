@@ -64,6 +64,23 @@ namespace Znake.Gpu
         public uint segmentCount;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct GpuFruitCs
+    {
+        public uint id;
+        public uint posX, posY;
+        public double toneR, toneG, toneB;
+        public double remaining;
+        public uint vineId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GpuFruitOutCs
+    {
+        public uint fruitId;
+        public uint eaten;
+    }
+
     internal static class GpuWorld
     {
         internal const int MaxBody = 64;
@@ -139,6 +156,43 @@ namespace Znake.Gpu
                 }
             }
             return StructArrayToBytes(cells);
+        }
+
+        internal static byte[] PackFruits(IList<Fruit> fruits)
+        {
+            var arr = new GpuFruitCs[fruits.Count];
+            for (int f = 0; f < fruits.Count; ++f)
+            {
+                var fruit = fruits[f];
+                var g = new GpuFruitCs();
+                g.id = (uint)fruit.Id;
+                g.posX = (uint)fruit.Position.X;
+                g.posY = (uint)fruit.Position.Y;
+                g.toneR = fruit.Tone.R;
+                g.toneG = fruit.Tone.G;
+                g.toneB = fruit.Tone.B;
+                g.remaining = fruit.Remaining;
+                g.vineId = (uint)fruit.VineId;
+                arr[f] = g;
+            }
+            return StructArrayToBytes(arr);
+        }
+
+        internal static byte[] PackFruitOut(int count)
+        {
+            var arr = new GpuFruitOutCs[count];
+            for (int f = 0; f < count; ++f) { arr[f].fruitId = 0u; arr[f].eaten = 0u; }
+            return StructArrayToBytes(arr);
+        }
+
+        internal static void UnpackFruitOut(byte[] data, IList<Fruit> fruits, IList<uint> eatenIndices)
+        {
+            var outs = BytesToStructArray<GpuFruitOutCs>(data);
+            for (int f = 0; f < outs.Length && f < fruits.Count; ++f)
+            {
+                if (outs[f].eaten != 0u)
+                    eatenIndices.Add((uint)f);
+            }
         }
 
         internal static unsafe void UnpackSnakesOut(byte[] data, IList<Snake> snakes)

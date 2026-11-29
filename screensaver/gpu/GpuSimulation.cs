@@ -65,7 +65,8 @@ namespace Znake.Gpu
         [DllImport(Dll, EntryPoint = "ZnakeGpuRunTurn", ExactSpelling = true,
             CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
         private static extern int NativeRunTurn(uint shaderHandle, uint snakeHandle, uint cellHandle,
-            uint fieldRawHandle, uint fieldPrevHandle, uint snakeOutHandle, uint cellOutHandle,
+            uint fieldRawHandle, uint fieldPrevHandle, uint fruitHandle,
+            uint snakeOutHandle, uint cellOutHandle, uint fruitOutHandle,
             uint groupX, uint groupY, uint groupZ, out double computeMs, out double readbackMs,
             [Out] StringBuilder report, uint reportCap);
 
@@ -120,7 +121,8 @@ namespace Znake.Gpu
             }
 
             internal void RunTurn(string shaderFolder, GpuBuffer snakeBuf, GpuBuffer cellBuf,
-                GpuBuffer fieldRawBuf, GpuBuffer fieldPrevBuf, GpuBuffer snakeOutBuf, GpuBuffer cellOutBuf,
+                GpuBuffer fieldRawBuf, GpuBuffer fieldPrevBuf, GpuBuffer fruitBuf,
+                GpuBuffer snakeOutBuf, GpuBuffer cellOutBuf, GpuBuffer fruitOutBuf,
                 uint groupX, uint groupY, uint groupZ, out double computeMs, out double readbackMs)
             {
                 if (disposed) throw new ObjectDisposedException("Device");
@@ -137,7 +139,8 @@ namespace Znake.Gpu
                 if (result != 0) throw new InvalidOperationException("Compute shader compile failed: " + creport);
 
                 result = NativeRunTurn(shaderHandle, snakeBuf.Handle, cellBuf.Handle, fieldRawBuf.Handle,
-                    fieldPrevBuf.Handle, snakeOutBuf.Handle, cellOutBuf.Handle,
+                    fieldPrevBuf.Handle, fruitBuf.Handle,
+                    snakeOutBuf.Handle, cellOutBuf.Handle, fruitOutBuf.Handle,
                     groupX, groupY, groupZ, out computeMs, out readbackMs, creport, (uint)creport.Capacity);
                 if (result != 0) throw new InvalidOperationException("GPU turn dispatch failed: " + creport);
             }

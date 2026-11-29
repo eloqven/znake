@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Znake.Gpu
+{
+    /// <summary>
+    /// Native bridge to the persistent GPU simulation runtime (ZnakeGpuRuntime.dll).
+    /// Owns one D3D11 device on the selected adapter and a set of typed byte buffers
+    /// that hold the complete ordered world across turns.
+    /// </summary>
+    internal static class GpuSimulation
+    {
+        private const string Dll = "ZnakeGpuRuntime.dll";
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int CreateDeviceDelegate([MarshalAs(UnmanagedType.LPWStr)] string adapterName,
+            [Out] StringBuilder report, uint reportCapacity);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuCreateDevice", ExactSpelling = true,
+            CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int CreateDevice(string adapterName, [Out] StringBuilder report, uint reportCapacity);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuReleaseDevice", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void ReleaseDevice();
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuCreateBuffer", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int CreateBuffer(uint byteWidth, IntPtr initialData, out uint handle);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuDestroyBuffer", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void DestroyBuffer(uint handle);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuWriteBuffer", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int WriteBuffer(uint handle, IntPtr data, uint byteWidth);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuReadBuffer", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int ReadBuffer(uint handle, IntPtr data, uint byteWidth, out double readbackMs);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuBufferByteWidth", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int BufferByteWidth(uint handle, out uint byteWidth);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuAdapterInfo", ExactSpelling = true,
+            CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int AdapterInfo([Out] StringBuilder name, uint nameCapacity,
+            out uint vendorId, out uint deviceId);
+
+        internal sealed class Device : IDisposable
+        {
+            private readonly string adapterName;
+            private bool disposed;
+            internal string AdapterDescription { get; private set; }
+            internal uint VendorId { get; private set; }
+            internal uint DeviceId { get; private set; }
+            internal readonly Dictionary<uint, GpuBuffer> Buffers = new Dictionary<uint, GpuBuffer>();
+
+            internal Device(string adapterName)
+            {
+                this.adapterName = adapterName;
+                var report = new StringBuilder(1024);
+                int result = CreateDevice(adapterName, report, (uint)report.Capacity);
+                if (result != 0) throw new InvalidOperationException("GPU device creation failed: " + report);
+                var info = new StringBuilder(256);
+                uint vendor, device;
+                if (AdapterInfo(info, (uint)info.Capacity, out vendor, out device) != 0)
+                    throw new InvalidOperationException("Could not query the GPU adapter identity.");
+                AdapterDescription = info.ToString();
+                VendorId = vendor;
+                DeviceId = device;
+            }
+
+            internal GpuBuffer CreateGpuBuffer(byte[] initialData)
+            {
+                if (disposed) throw new ObjectDisposedException("Device");
+                uint handle;
+                IntPtr pinned = IntPtr.Zero;
+                try
+                {
+                    if (initialData != null && initialData.Length > 0)
+                    {
+                        pinned = Marshal.AllocHGlobal(initialData.Length);
+                        Marshal.Copy(initialData, 0, pinned, initialData.Length);
+                    }
+                    int result = CreateBuffer((uint)(initialData == null ? 1 : initialData.Length), pinned, out handle);
+                    if (result != 0) throw new InvalidOperationException("GPU buffer creation failed.");
+                    var buffer = new GpuBuffer(this, handle);
+                    Buffers[handle] = buffer;
+                    return buffer;
+                }
+                finally
+                {
+                    if (pinned != IntPtr.Zero) Marshal.FreeHGlobal(pinned);
+                }
+            }
+
+            internal void DestroyBuffer(uint handle)
+            {
+                DestroyBuffer(handle);
+                Buffers.Remove(handle);
+            }
+
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                foreach (var buffer in Buffers.Values) buffer.Dispose();
+                Buffers.Clear();
+                ReleaseDevice();
+            }
+        }
+
+        internal sealed class GpuBuffer : IDisposable
+        {
+            private readonly Device device;
+            private readonly uint handle;
+            private bool disposed;
+            internal uint Handle { get { return handle; } }
+            internal uint ByteWidth { get; private set; }
+
+            internal GpuBuffer(Device device, uint handle)
+            {
+                this.device = device;
+                this.handle = handle;
+                uint width;
+                if (BufferByteWidth(handle, out width) != 0) throw new InvalidOperationException("Unknown GPU buffer.");
+                ByteWidth = width;
+            }
+
+            internal void Write(byte[] data)
+            {
+                if (disposed) throw new ObjectDisposedException("GpuBuffer");
+                if (data.Length > ByteWidth) throw new ArgumentOutOfRangeException("data",
+                    "The write exceeds the GPU buffer capacity.");
+                IntPtr pinned = Marshal.AllocHGlobal(data.Length);
+                try
+                {
+                    Marshal.Copy(data, 0, pinned, data.Length);
+                    int result = WriteBuffer(handle, pinned, (uint)data.Length);
+                    if (result != 0) throw new InvalidOperationException("GPU buffer write failed.");
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(pinned);
+                }
+            }
+
+            internal byte[] Read(out double readbackMs)
+            {
+                if (disposed) throw new ObjectDisposedException("GpuBuffer");
+                var data = new byte[ByteWidth];
+                IntPtr pinned = Marshal.AllocHGlobal(data.Length);
+                try
+                {
+                    int result = ReadBuffer(handle, pinned, (uint)data.Length, out readbackMs);
+                    if (result != 0) throw new InvalidOperationException("GPU buffer read failed.");
+                    Marshal.Copy(pinned, data, 0, data.Length);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(pinned);
+                }
+                return data;
+            }
+
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                device.DestroyBuffer(handle);
+            }
+        }
+    }
+}

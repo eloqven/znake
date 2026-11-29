@@ -22,6 +22,7 @@ namespace Znake.Tests
                 HeadlessControlTests.Run();
                 ReplayOverlayTests.Run();
                 ControlPanelShellTests.Run();
+                SimulationParityTests.Run();
                 SetupStepTests.Run();
                 RunStepTests.Run();
                 RenderHistoryTests.Run();

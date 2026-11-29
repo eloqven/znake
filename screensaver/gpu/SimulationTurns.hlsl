@@ -84,6 +84,8 @@ cbuffer TurnParams : register(b0) {
     double night;
     uint randomState;
     uint fruitCount;
+    uint browserBerryAi;
+    uint preferBerryColors;
 };
 
 StructuredBuffer<GpuSnake>   g_snakes   : register(t0);
@@ -117,6 +119,41 @@ static double ColorDifference(double r1, double g1, double b1, double r2, double
 // AdventureRadius (BrowserBerryAi port): 5 * max(0.2, 1 + Signed(Adventure))
 static double AdventureRadius(double adventure) {
     return 5.0 * max(0.2, 1.0 + ZnakeSigned(adventure));
+}
+
+// ChooseTarget (BrowserBerryAi port): find the best fruit target for the snake.
+// Returns target fruit index (-1 = none) and followingParent flag.
+struct ChooseTargetResult {
+    int targetFruitIdx;
+    uint followingParent;
+};
+
+static ChooseTargetResult ChooseTarget(GpuSnake snake, Cell head) {
+    ChooseTargetResult result;
+    result.targetFruitIdx = -1;
+    result.followingParent = 0u;
+
+    double gene = ZnakeSigned(snake.genes[41]); // Gene.FoodSeeking
+    if (gene <= -1) return result;
+
+    double best = 1e30;
+    int targetIdx = -1;
+
+    for (uint f = 0; f < fruitCount; ++f) {
+        GpuFruit fr = g_fruits[f];
+        int d = GridDist(head.x, head.y, (int)fr.posX, (int)fr.posY);
+        double score = (double)d * (1 - 2 * max(0, gene));
+        if (preferBerryColors != 0) {
+            score += 2.8 * (2 * ColorDifference(snake.skinR, snake.skinG, snake.skinB,
+                fr.toneR, fr.toneG, fr.toneB) - 1);
+        }
+        if (score >= best) continue;
+        best = score;
+        targetIdx = (int)f;
+    }
+
+    result.targetFruitIdx = targetIdx;
+    return result;
 }
 
 [numthreads(64, 1, 1)]
@@ -185,20 +222,26 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     }
 
     // ---- Steering (ChooseHeading port) ----
-
-    // Nearest fruit within vision radius.
-    double visionRadius = snake.genes[37]; // Gene.VisionRadius
-    int bestFruitIdx = -1;
-    int bestFruitDist = 2147483647;
-    for (uint f = 0; f < fruitCount; ++f) {
-        GpuFruit fr = g_fruits[f];
-        int d = GridDist(head.x, head.y, (int)fr.posX, (int)fr.posY);
-        if (d <= (int)visionRadius && d < bestFruitDist) {
-            bestFruitDist = d;
-            bestFruitIdx = (int)f;
+    int browserBerryTargetIdx = -1;
+    uint browserBerryFollowingParent = 0u;
+    if (browserBerryAi != 0) {
+        ChooseTargetResult ct = ChooseTarget(snake, head);
+        browserBerryTargetIdx = ct.targetFruitIdx;
+        browserBerryFollowingParent = ct.followingParent;
+    } else {
+        // Nearest fruit within vision radius (normal steering).
+        double visionRadius = snake.genes[37]; // Gene.VisionRadius
+        int bestFruitDist = 2147483647;
+        for (uint f = 0; f < fruitCount; ++f) {
+            GpuFruit fr = g_fruits[f];
+            int d = GridDist(head.x, head.y, (int)fr.posX, (int)fr.posY);
+            if (d <= (int)visionRadius && d < bestFruitDist) {
+                bestFruitDist = d;
+                browserBerryTargetIdx = (int)f;
+            }
         }
     }
-    bool sawFruit = (bestFruitIdx >= 0);
+    bool sawFruit = (browserBerryTargetIdx >= 0);
     if (sawFruit) {
         // activate VisionRadius gene (carried; no side effect needed here)
     }
@@ -235,8 +278,13 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
         }
         double baseScore = -color + (candidate == heading ? 0.07 : 0.0) + jitter;
 
-        if (sawFruit && bestFruitIdx >= 0) {
-            GpuFruit fr = g_fruits[(uint)bestFruitIdx];
+        if (browserBerryAi != 0 && browserBerryTargetIdx >= 0) {
+            // Browser Berry AI: steer toward the chosen target fruit.
+            GpuFruit fr = g_fruits[(uint)browserBerryTargetIdx];
+            int distToTarget = GridDist(dest.x, dest.y, (int)fr.posX, (int)fr.posY);
+            baseScore -= 13.0 * (double)distToTarget;
+        } else if (sawFruit) {
+            GpuFruit fr = g_fruits[(uint)browserBerryTargetIdx];
             baseScore += 13.0 * ((double)GridDist(head.x, head.y, (int)fr.posX, (int)fr.posY)
                                 - (double)GridDist(dest.x, dest.y, (int)fr.posX, (int)fr.posY));
         }
@@ -297,12 +345,14 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
         // Fruit consumption at head cell.
         o.ateFruitId = 0u;
         o.ateFruit = 0u;
-        if (sawFruit && bestFruitIdx >= 0 && bestFruitDist == 0) {
-            // head landed on the nearest fruit cell
-            GpuFruit fr = g_fruits[(uint)bestFruitIdx];
-            o.ateFruitId = (uint)(bestFruitIdx + 1u); // 1-based index+1
-            o.ateFruit = 1u;
-            o.energy += 1.0; // placeholder energy award; full port later
+        if (browserBerryTargetIdx >= 0) {
+            GpuFruit fr = g_fruits[(uint)browserBerryTargetIdx];
+            if (dest.x == (int)fr.posX && dest.y == (int)fr.posY) {
+                // head landed on the target fruit cell
+                o.ateFruitId = (uint)(browserBerryTargetIdx + 1u); // 1-based index+1
+                o.ateFruit = 1u;
+                o.energy += 1.0; // placeholder energy award; full port later
+            }
         }
     } else {
         // no valid move: keep body, advance moves only

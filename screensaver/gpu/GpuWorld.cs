@@ -12,8 +12,8 @@ namespace Znake.Gpu
     {
         public uint id;
         public uint resident;
-        public fixed double genes[42];
-        public fixed double learned[42];
+        public fixed double genes[45];
+        public fixed double learned[45];
         public uint bodyCount;
         public fixed uint bodyX[64];
         public fixed uint bodyY[64];
@@ -56,6 +56,8 @@ namespace Znake.Gpu
         public uint bodyCount;
         public double highStressSeconds;
         public double recentStressSpike;
+        public fixed double genes[45];
+        public fixed double learned[45];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -88,7 +90,7 @@ namespace Znake.Gpu
     internal static class GpuWorld
     {
         internal const int MaxBody = 64;
-        internal const int GeneCount = 42;
+        internal const int GeneCount = 45;
 
         internal static unsafe byte[] PackSnakes(IList<Snake> snakes)
         {

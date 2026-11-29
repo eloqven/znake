@@ -24,8 +24,8 @@ struct GpuCell {
 struct GpuSnake {
     uint  id;
     uint  resident;
-    double genes[42];
-    double learned[42];
+    double genes[45];
+    double learned[45];
     uint  bodyCount;
     uint  bodyX[64];
     uint  bodyY[64];
@@ -45,8 +45,8 @@ struct GpuSnake {
 struct GpuSnakeOut {
     uint  id;
     uint  resident;
-    double genes[42];
-    double learned[42];
+    double genes[45];
+    double learned[45];
     uint  bodyCount;
     uint  bodyX[64];
     uint  bodyY[64];
@@ -107,6 +107,18 @@ static double RgbDist(double r1, double g1, double b1, double r2, double g2, dou
     return dr*dr + dg*dg + db*db;
 }
 
+// ColorDifference (BrowserBerryAi port): (2*(r+g+b) + min - max) / 6
+static double ColorDifference(double r1, double g1, double b1, double r2, double g2, double b2) {
+    double r = abs(r1 - r2), g = abs(g1 - g2), b = abs(b1 - b2);
+    double nearest = min(r, min(g, b)), farthest = max(r, max(g, b));
+    return (2 * (r + g + b) + nearest - farthest) / 6;
+}
+
+// AdventureRadius (BrowserBerryAi port): 5 * max(0.2, 1 + Signed(Adventure))
+static double AdventureRadius(double adventure) {
+    return 5.0 * max(0.2, 1.0 + ZnakeSigned(adventure));
+}
+
 [numthreads(64, 1, 1)]
 void SimTurn(uint3 id : SV_DispatchThreadID) {
     uint s = id.x;
@@ -116,7 +128,7 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     GpuSnakeOut o;
     o.id = snake.id;
     o.resident = snake.resident;
-    for (uint g = 0; g < 42u; ++g) { o.genes[g] = snake.genes[g]; o.learned[g] = snake.learned[g]; }
+    for (uint g = 0; g < 45u; ++g) { o.genes[g] = snake.genes[g]; o.learned[g] = snake.learned[g]; }
     o.bodyCount = snake.bodyCount;
     [unroll]
     for (uint b = 0; b < 64u; ++b) { o.bodyX[b] = snake.bodyX[b]; o.bodyY[b] = snake.bodyY[b]; }

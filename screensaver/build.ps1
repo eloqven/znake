@@ -88,8 +88,30 @@ if ($ControlPanel) {
 }
 
 $target = Join-Path $outDir $fileName
-& $compiler @options "/out:$target" @sources
-if ($LASTEXITCODE -ne 0) { throw "C# compilation failed with exit code $LASTEXITCODE." }
+$compileTarget = $target
+if ($ControlPanel) {
+    $panelBuildId = [Guid]::NewGuid().ToString('N')
+    $compileTarget = Join-Path $outDir "ZnakeControlPanel.building-$panelBuildId.exe"
+}
+
+try {
+    & $compiler @options "/out:$compileTarget" @sources
+    if ($LASTEXITCODE -ne 0) { throw "C# compilation failed with exit code $LASTEXITCODE." }
+    if ($ControlPanel) {
+        try {
+            if ([IO.File]::Exists($target)) {
+                [IO.File]::Replace($compileTarget, $target, [NullString]::Value)
+            } else {
+                [IO.File]::Move($compileTarget, $target)
+            }
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            $target = Join-Path $outDir "ZnakeControlPanel.update-$panelBuildId.exe"
+            [IO.File]::Move($compileTarget, $target)
+        }
+    }
+} finally {
+    if ($ControlPanel) { [IO.File]::Delete($compileTarget) }
+}
 Write-Output $target
 
 if ($Test) { & $target; if ($LASTEXITCODE -ne 0) { throw "Screensaver tests failed." } }

@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 
 namespace Znake.Tests
 {
@@ -10,6 +11,7 @@ namespace Znake.Tests
             ThemeToggle();
             StayOnRunCancelsCountdown();
             SingleToastFlag();
+            DetectsOnlyNewerPublishedPanelBuilds();
         }
 
         private static void AppSettingsRoundTrip()
@@ -40,6 +42,41 @@ namespace Znake.Tests
             TestRunner.Check(dark.Mode  == Znake.ControlPanel.ThemeMode.Dark,  "Dark palette mode");
             TestRunner.Check(light.Mode == Znake.ControlPanel.ThemeMode.Light, "Light palette mode");
             TestRunner.Check(dark.Surface != light.Surface, "Dark/Light surface colors differ");
+        }
+
+        private static void DetectsOnlyNewerPublishedPanelBuilds()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "znake-panel-builds-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                var runningUtc = new DateTime(2026, 11, 28, 10, 0, 0, DateTimeKind.Utc);
+                string canonical = WriteBuild(folder, "ZnakeControlPanel.exe", runningUtc);
+                WriteBuild(folder, "ZnakeControlPanel.building-in-progress.exe", runningUtc.AddMinutes(4));
+                WriteBuild(folder, "ZnakeHeadless.exe", runningUtc.AddMinutes(5));
+                WriteBuild(folder, "ZnakeControlPanel.update-old.exe", runningUtc.AddMinutes(-1));
+                TestRunner.Check(Znake.ControlPanel.Program.FindNewerBuild(folder, runningUtc) == null,
+                    "Current, older and unfinished builds do not offer a restart");
+
+                WriteBuild(folder, "ZnakeControlPanel.update-first.exe", runningUtc.AddMinutes(1));
+                string newer = WriteBuild(folder, "ZnakeControlPanel.update-second.exe", runningUtc.AddMinutes(2));
+                TestRunner.Check(Znake.ControlPanel.Program.FindNewerBuild(folder, runningUtc) == newer,
+                    "Restart selects the newest successfully published side-by-side build");
+                File.SetLastWriteTimeUtc(canonical, runningUtc.AddMinutes(3));
+                TestRunner.Check(Znake.ControlPanel.Program.FindNewerBuild(folder, runningUtc) == canonical,
+                    "A newer build at the original executable path also offers a restart");
+                TestRunner.Check(Znake.ControlPanel.Program.FindNewerBuild(folder, runningUtc.AddMinutes(3)) == null,
+                    "Launching the newer build clears the restart offer");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        private static string WriteBuild(string folder, string name, DateTime timestamp)
+        {
+            string path = Path.Combine(folder, name);
+            File.WriteAllText(path, name);
+            File.SetLastWriteTimeUtc(path, timestamp);
+            return path;
         }
 
         private static void StayOnRunCancelsCountdown()

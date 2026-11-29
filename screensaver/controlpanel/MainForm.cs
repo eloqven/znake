@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Media;
@@ -31,6 +32,10 @@ namespace Znake.ControlPanel
         private readonly Button btnRenderPill = new Button { Text = "3 · Render" };
         private readonly Button btnHistory    = new Button { Text = "History"   };
         private readonly Button btnTheme      = new Button { Text = "☀ Light"  };
+        private readonly Button btnRestart    = new Button { Text = "Restart to update", AutoSize = true, Visible = false, Tag = "accent" };
+        private readonly Timer updateTimer = new Timer { Interval = 1500 };
+        private readonly DateTime runningBuildUtc = File.GetLastWriteTimeUtc(Application.ExecutablePath);
+        private bool restarting;
 
         // panels
         private readonly Panel pnlSetup  = new Panel { Dock = DockStyle.Fill };
@@ -125,6 +130,8 @@ namespace Znake.ControlPanel
             btnTheme.Height = 28;
             btnTheme.FlatStyle = FlatStyle.Flat;
             flow.Controls.Add(btnTheme);
+            btnRestart.MinimumSize = new Size(0, 28);
+            flow.Controls.Add(btnRestart);
             bar.Controls.Add(flow);
             return bar;
         }
@@ -138,6 +145,13 @@ namespace Znake.ControlPanel
             btnRenderPill.Click += delegate(object s, EventArgs e) { ShowStep(2); };
             btnHistory.Click    += OnShowHistory;
             btnTheme.Click      += OnToggleTheme;
+            btnRestart.Click    += OnRestart;
+            updateTimer.Tick    += delegate { RefreshRestartButton(); };
+            Shown += delegate
+            {
+                RefreshRestartButton();
+                updateTimer.Start();
+            };
 
             setupStep.SettingsChanged += delegate(object s, EventArgs e)
             {
@@ -178,8 +192,7 @@ namespace Znake.ControlPanel
                         return;
                     }
                 }
-                preview.PersistToSettings(settings);
-                settings.Save(dataRoot);
+                if (!restarting) PersistSettings();
                 CleanupNotifyIcon();
             };
             runStep.RunEnded += delegate
@@ -188,6 +201,58 @@ namespace Znake.ControlPanel
                 closeAfterRun = false;
                 Close();
             };
+        }
+
+        private void PersistSettings()
+        {
+            preview.PersistToSettings(settings);
+            settings.Save(dataRoot);
+        }
+
+        private bool CanRestart
+        {
+            get { return runStep.Machine.State != RunStepState.Running && !renderStep.IsRendering; }
+        }
+
+        private void RefreshRestartButton()
+        {
+            btnRestart.Visible = Program.FindNewerBuild(AppDomain.CurrentDomain.BaseDirectory, runningBuildUtc) != null;
+            btnRestart.Enabled = CanRestart;
+        }
+
+        private void OnRestart(object sender, EventArgs e)
+        {
+            if (!CanRestart) return;
+            string latest = Program.FindNewerBuild(AppDomain.CurrentDomain.BaseDirectory, runningBuildUtc);
+            if (latest == null)
+            {
+                btnRestart.Hide();
+                return;
+            }
+
+            try
+            {
+                PersistSettings();
+                var info = new ProcessStartInfo(latest) { UseShellExecute = false };
+                using (Process replacement = Process.Start(info))
+                {
+                    if (replacement == null) throw new InvalidOperationException("The updated control panel did not start.");
+                }
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, error.Message, "Could not restart", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            restarting = true;
+            Close();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) updateTimer.Dispose();
+            base.Dispose(disposing);
         }
 
         // ── Keyboard Shortcuts ───────────────────────────────────────────────

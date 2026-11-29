@@ -26,6 +26,7 @@ namespace Znake.ControlPanel
         private readonly Label    lblStatus  = new Label  { AutoSize = true };
 
         public event EventHandler RenderComplete;
+        internal bool IsRendering { get; private set; }
 
         public RenderStep(AppSettings settings, HistoryStore history)
         {
@@ -43,13 +44,14 @@ namespace Znake.ControlPanel
             sourceFolder = folder;
             if (!String.IsNullOrEmpty(folder))
                 txtMp4.Text = Path.Combine(folder, "output.mp4");
-            btnRender.Enabled = !String.IsNullOrEmpty(folder) && Directory.Exists(folder);
+            btnRender.Enabled = !IsRendering && !String.IsNullOrEmpty(folder) && Directory.Exists(folder);
         }
 
         // ── Launch render ────────────────────────────────────────────────────
 
         private void StartRender()
         {
+            if (IsRendering) return;
             if (String.IsNullOrEmpty(sourceFolder) || !Directory.Exists(sourceFolder))
             {
                 lblStatus.Text = "No source folder set.";
@@ -84,6 +86,7 @@ namespace Znake.ControlPanel
             };
 
             lblStatus.Text = "Rendering…";
+            IsRendering = true;
             btnRender.Enabled = false;
             btnPlay.Enabled   = false;
 
@@ -101,6 +104,8 @@ namespace Znake.ControlPanel
             try { proc.Start(); }
             catch (Exception ex)
             {
+                proc.Dispose();
+                IsRendering = false;
                 btnRender.Enabled = true;
                 lblStatus.Text = "Error: " + ex.Message;
             }
@@ -108,6 +113,7 @@ namespace Znake.ControlPanel
 
         private void OnRenderExited(int exitCode, string mp4, double fps, double speed, bool vision, string enc)
         {
+            IsRendering = false;
             btnRender.Enabled = true;
             if (exitCode == 0 && File.Exists(mp4))
             {

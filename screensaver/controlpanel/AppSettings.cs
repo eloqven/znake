@@ -16,6 +16,7 @@ namespace Znake.ControlPanel
         [DataMember(Name = "durationSeconds")] public double DurationSeconds = 7200;
         [DataMember(Name = "snapshotSeconds")] public double SnapshotSeconds = 1;
         [DataMember(Name = "pace")] public double Pace = 0;
+        [DataMember(Name = "simulationDevice", EmitDefaultValue = false)] public string SimulationDevice;
         [DataMember(Name = "spawnMode")] public string SpawnMode = "edge";
         [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
         [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
@@ -35,6 +36,7 @@ namespace Znake.ControlPanel
                 DurationSeconds = DurationSeconds,
                 SnapshotSeconds = SnapshotSeconds,
                 Pace = Pace,
+                SimulationDevice = SimulationDevice,
                 SpawnMode = SpawnMode,
                 BrowserBerryRules = BrowserBerryRules == null ? null : new BrowserBerryOptions
                 {

@@ -14,6 +14,7 @@ namespace Znake.Tests
     {
         public static void Run()
         {
+            UnsupportedSimulationDevicePreservesOutput();
             RandomSpawnPlacesAllSnakesInsideArenaWithNoEntering();
             RandomSpawnRejectsCastLargerThanFreeCells();
             ValidateOnlyChecksCastWithoutCreatingFolder();
@@ -27,6 +28,16 @@ namespace Znake.Tests
             BrowserBerryOptionsSurviveResume();
             ContinuationUsesTheCommittedWorld(false);
             ContinuationUsesTheCommittedWorld(true);
+        }
+
+        private static void UnsupportedSimulationDevicePreservesOutput()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "Znake-gpu-unavailable-" + Guid.NewGuid().ToString("N"));
+            int invalid = Znake.Headless.Program.Run(new[] { "--simulation-device", "unknown", "--folder", folder });
+            int gpu = Znake.Headless.Program.Run(new[] { "--simulation-device", "gpu", "--gpu-adapter",
+                "Znake missing adapter fixture", "--folder", folder });
+            TestRunner.Check(invalid == 2 && gpu != 0 && !Directory.Exists(folder),
+                "Invalid and unavailable simulation devices leave the destination untouched");
         }
 
         private static void BrowserBerryOptionsSurviveResume()

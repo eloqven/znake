@@ -21,6 +21,7 @@ namespace Znake.Headless
         [DataMember(Name = "status")] public string Status;
         [DataMember(Name = "untilExtinction", EmitDefaultValue = false)] public bool UntilExtinction;
         [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
+        [DataMember(Name = "simulationDevice", EmitDefaultValue = false)] public string SimulationDevice;
         [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
         [DataMember(Name = "flashFallLanding", EmitDefaultValue = false)] public bool FlashFallLanding;
         [DataMember(Name = "sourceFolder", EmitDefaultValue = false)] public string SourceFolder;
@@ -170,6 +171,8 @@ namespace Znake.Headless
             int cast = 89, square = 24;
             uint seed = 20261127;
             bool replay = true, resume = false, validateOnly = false, untilExtinction = false;
+            bool probeGpu = false;
+            string gpuAdapter = null, simulationDevice = "cpu";
             bool secondsSet = false, castSet = false, squareSet = false, spawnSet = false;
             bool browserBerryAi = false, noWrap = false, preferBerryColors = false, lifelongBond = false;
             bool fallingDamage = false, flashFallLanding = false;
@@ -206,6 +209,9 @@ namespace Znake.Headless
                         case "--falling-damage": fallingDamage = true; break;
                         case "--flash-fall-landing": flashFallLanding = true; break;
                         case "--validate-only": validateOnly = true; break;
+                        case "--probe-gpu": probeGpu = true; break;
+                        case "--gpu-adapter": gpuAdapter = Next(args, ref index); break;
+                        case "--simulation-device": simulationDevice = Next(args, ref index).ToLowerInvariant(); break;
                         case "--no-replay": replay = false; break;
                         default:
                             Console.Error.WriteLine("Unknown argument: " + args[index]);
@@ -216,6 +222,31 @@ namespace Znake.Headless
             catch (Exception error)
             {
                 Console.Error.WriteLine(error.Message);
+                return 2;
+            }
+
+            if (simulationDevice != "cpu" && simulationDevice != "gpu")
+            {
+                Console.Error.WriteLine("--simulation-device expects cpu or gpu.");
+                return 2;
+            }
+            if (probeGpu && simulationDevice == "gpu")
+            {
+                Console.Error.WriteLine("--probe-gpu is a diagnostic and cannot be combined with a GPU simulation request.");
+                return 2;
+            }
+            if (probeGpu || simulationDevice == "gpu")
+            {
+                string report;
+                bool success = SimulationProbe.Run(gpuAdapter ?? SimulationProbe.DefaultAdapter, out report);
+                (success ? Console.Out : Console.Error).WriteLine(report);
+                if (probeGpu) return success ? 0 : 1;
+                if (success) Console.Error.WriteLine(SimulationProbe.GpuUnavailable);
+                return 1;
+            }
+            if (gpuAdapter != null)
+            {
+                Console.Error.WriteLine("--gpu-adapter requires --probe-gpu or --simulation-device gpu.");
                 return 2;
             }
 
@@ -819,6 +850,7 @@ namespace Znake.Headless
             {
                 Show = Path.GetFileName(folder),
                 Status = state,
+                SimulationDevice = "CPU",
                 UntilExtinction = world.ShowUntilExtinction,
                 BrowserBerryRules = world.BrowserBerryRules,
                 FallingDamage = world.FallingDamage,

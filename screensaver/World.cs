@@ -816,7 +816,7 @@ namespace Znake
             double mean = second < 0 ? firstDrop : 0.5 * (firstDrop + secondDrop);
             double susceptibility = Numbers.Signed(snake.Express(Gene.FallSusceptibility, 0));
             if (susceptibility > -1) snake.ActivateGene(Gene.FallSusceptibility);
-            double probability = 1 - Math.Pow(0.9, mean * (1 + susceptibility));
+            double probability = FallProbability(mean * (1 + susceptibility));
             if (random.Next() >= probability) return -1;
             if (second >= 0 && random.Index(2) == 1)
             {
@@ -825,6 +825,11 @@ namespace Znake
             }
             drop = firstDrop;
             return first;
+        }
+
+        internal static double FallProbability(double exponent)
+        {
+            return 1 - Math.Pow(0.9, exponent);
         }
 
         internal void RecordFall(Cell landing)

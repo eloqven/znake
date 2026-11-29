@@ -29,6 +29,7 @@ namespace Znake.ControlPanel
         private readonly NumericUpDown nudSnapshot = new NumericUpDown { Minimum = 1, Maximum = 60, DecimalPlaces = 1, Increment = 0.5m };
         private readonly NumericUpDown nudPace    = new NumericUpDown { Minimum = 0, Maximum = 1000, DecimalPlaces = 1, Increment = 0.1m };
         private readonly ComboBox cmbSpawn       = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90 };
+        private readonly ComboBox cmbDevice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 325 };
         private readonly CheckBox chkBrowserBerryAi = new CheckBox { Text = "Browser berry AI", AutoSize = true };
         private readonly CheckBox chkWrapEdges = new CheckBox { Text = "Wrap edges", AutoSize = true, Checked = true };
         private readonly CheckBox chkPreferBerryColors = new CheckBox { Text = "Prefer berry colors", AutoSize = true };
@@ -105,6 +106,7 @@ namespace Znake.ControlPanel
             else sb.Append("--continue-from \"" + sourceFolder + "\"");
             sb.Append(" --seconds " + cfg.DurationSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
             sb.Append(" --snapshot " + cfg.SnapshotSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append(cfg.SimulationDevice == "gpu" ? " --simulation-device gpu" : " --simulation-device cpu");
             if (cfg.Pace > 0)
                 sb.Append(" --pace " + cfg.Pace.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
             if (sourceFolder == null) sb.Append(" --spawn " + cfg.SpawnMode);
@@ -178,6 +180,8 @@ namespace Znake.ControlPanel
             AddRow(layout, row++, "Duration (s):", nudDuration);
             AddRow(layout, row++, "Snapshot (s):", nudSnapshot);
             AddRow(layout, row++, "Pace (0=max):", nudPace);
+            cmbDevice.Items.AddRange(new object[] { "CPU", Znake.Headless.SimulationProbe.DefaultAdapter + " (probe only)" });
+            AddRow(layout, row++, "Simulation device", cmbDevice);
             AddRow(layout, row++, "Spawn:", cmbSpawn);
             AddRow(layout, row++, "Steering:", BuildInlineRow(chkBrowserBerryAi, chkWrapEdges, chkPreferBerryColors));
             AddRow(layout, row++, "Gameplay:", BuildInlineRow(chkLifelongBond, chkFallingDamage, chkFlashFallLanding));
@@ -268,6 +272,7 @@ namespace Znake.ControlPanel
             chkLifelongBond.CheckedChanged += OnFormValueChanged;
             chkFallingDamage.CheckedChanged += OnFormValueChanged;
             chkFlashFallLanding.CheckedChanged += OnFormValueChanged;
+            cmbDevice.SelectedIndexChanged += OnFormValueChanged;
 
             txtBackground.TextChanged   += OnFormValueChanged;
             cmbZoom.SelectedIndexChanged += OnFormValueChanged;
@@ -467,6 +472,7 @@ namespace Znake.ControlPanel
                 nudDuration.Value   = (decimal)cfg.DurationSeconds;
                 nudSnapshot.Value   = (decimal)cfg.SnapshotSeconds;
                 nudPace.Value       = (decimal)cfg.Pace;
+                cmbDevice.SelectedIndex = cfg.SimulationDevice == "gpu" ? 1 : 0;
                 SelectSpawn(cfg.SpawnMode);
                 chkBrowserBerryAi.Checked = cfg.BrowserBerryRules != null;
                 chkWrapEdges.Checked = cfg.BrowserBerryRules == null || !cfg.BrowserBerryRules.Walls;
@@ -499,6 +505,7 @@ namespace Znake.ControlPanel
             cfg.DurationSeconds = (double)nudDuration.Value;
             cfg.SnapshotSeconds = (double)nudSnapshot.Value;
             cfg.Pace            = (double)nudPace.Value;
+            cfg.SimulationDevice = cmbDevice.SelectedIndex == 1 ? "gpu" : "cpu";
             cfg.SpawnMode       = cmbSpawn.SelectedItem != null ? cmbSpawn.SelectedItem.ToString() : "edge";
             cfg.BrowserBerryRules = chkBrowserBerryAi.Checked ? new BrowserBerryOptions
             {

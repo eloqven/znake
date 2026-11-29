@@ -52,6 +52,9 @@ if ($Widget) {
 }
 
 $controlPanelDir = Join-Path $PSScriptRoot 'controlpanel'
+if ($Test -or $Headless -or $ControlPanel) {
+    $sources += Join-Path $PSScriptRoot 'gpu\SimulationProbe.cs'
+}
 
 if ($Test) {
     $fileName = 'ZnakeTests.exe'

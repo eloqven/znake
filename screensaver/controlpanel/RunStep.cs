@@ -61,6 +61,7 @@ namespace Znake.ControlPanel
         private readonly Button      btnProceed   = new Button { Text = "Proceed →", Tag = "accent" };
         private readonly Button      btnContinue  = new Button { Text = "Continue from last run", AutoSize = true };
         private readonly Label lblContinuation = new Label { AutoSize = true, MaximumSize = new System.Drawing.Size(620, 0), Tag = "muted" };
+        private readonly Label lblDevice = new Label { AutoSize = true, Tag = "muted" };
 
         public event EventHandler ProceedToRender;
         public event EventHandler<string> OutputFolderReady;
@@ -96,6 +97,12 @@ namespace Znake.ControlPanel
         private void StartRun(string folder, bool resume, ContinuationSource source, string replacement)
         {
             if (runnerProcess != null) return;
+            if (settings.Setup.SimulationDevice == "gpu")
+            {
+                CancelCountdown();
+                lblState.Text = SimulationProbe.DefaultAdapter + ": " + SimulationProbe.GpuUnavailable;
+                return;
+            }
 
             countdownTimer.Stop();
             EndPreviewFlash();
@@ -109,6 +116,7 @@ namespace Znake.ControlPanel
             pendingSourceState = machine.State;
             outputFolder = null;
             lblGameSecs.Text = lblPopulation.Text = lblMoves.Text = "";
+            lblDevice.Text = "";
             try
             {
                 outputFolder = Path.GetFullPath(folder);
@@ -177,6 +185,7 @@ namespace Znake.ControlPanel
             lblGameSecs.Text = "Game: " + entry.GameSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s";
             lblPopulation.Text = "Living: " + entry.Population + " · Starting cast: " + entry.Cast;
             lblMoves.Text = "Moves: " + entry.Moves;
+            lblDevice.Text = "Simulation: CPU";
             ShowSummaryBanner();
             UpdateButtons();
         }
@@ -240,6 +249,7 @@ namespace Znake.ControlPanel
                 lblGameSecs.Text   = "Game: " + current.GameSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s";
                 lblPopulation.Text = "Living: " + current.Population + " · Starting cast: " + current.Cast;
                 lblMoves.Text      = "Moves: " + current.Moves;
+                lblDevice.Text     = "Simulation: " + (current.SimulationDevice ?? "CPU");
                 if (recordContinuingRun)
                 {
                     recordContinuingRun = false;
@@ -488,6 +498,7 @@ namespace Znake.ControlPanel
             statsRow.Controls.Add(lblGameSecs);
             statsRow.Controls.Add(lblPopulation);
             statsRow.Controls.Add(lblMoves);
+            statsRow.Controls.Add(lblDevice);
             statsRow.Controls.Add(lblCountdown);
             layout.Controls.Add(statsRow);
 

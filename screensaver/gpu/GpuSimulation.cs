@@ -53,6 +53,17 @@ namespace Znake.Gpu
         private static extern int AdapterInfo([Out] StringBuilder name, uint nameCapacity,
             out uint vendorId, out uint deviceId);
 
+        [DllImport(Dll, EntryPoint = "ZnakeGpuCreateComputeShader", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int CreateComputeShader(string source, string entry, string target, out uint handle);
+
+        [DllImport(Dll, EntryPoint = "ZnakeGpuRunTurn", ExactSpelling = true,
+            CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int NativeRunTurn(uint shaderHandle, uint snakeHandle, uint cellHandle,
+            uint fieldRawHandle, uint fieldPrevHandle, uint snakeOutHandle, uint cellOutHandle,
+            uint groupX, uint groupY, uint groupZ, out double computeMs, out double readbackMs,
+            [Out] StringBuilder report, uint reportCap);
+
         internal sealed class Device : IDisposable
         {
             private readonly string adapterName;
@@ -99,6 +110,28 @@ namespace Znake.Gpu
                 {
                     if (pinned != IntPtr.Zero) Marshal.FreeHGlobal(pinned);
                 }
+            }
+
+            internal void RunTurn(string shaderFolder, GpuBuffer snakeBuf, GpuBuffer cellBuf,
+                GpuBuffer fieldRawBuf, GpuBuffer fieldPrevBuf, GpuBuffer snakeOutBuf, GpuBuffer cellOutBuf,
+                uint groupX, uint groupY, uint groupZ, out double computeMs, out double readbackMs)
+            {
+                if (disposed) throw new ObjectDisposedException("Device");
+                string mathPath = Path.Combine(shaderFolder, "SimulationMath.hlsli");
+                string turnPath = Path.Combine(shaderFolder, "SimulationTurns.hlsl");
+                if (!File.Exists(mathPath) || !File.Exists(turnPath))
+                    throw new FileNotFoundException("GPU shader source not found in " + shaderFolder);
+                string source = File.ReadAllText(mathPath) + "\n" + File.ReadAllText(turnPath);
+
+                uint shaderHandle;
+                var report = new StringBuilder(2048);
+                int result = CreateComputeShader(source, "SimTurn", "cs_5_0", out shaderHandle);
+                if (result != 0) throw new InvalidOperationException("Compute shader compile failed: " + report);
+
+                result = NativeRunTurn(shaderHandle, snakeBuf.Handle, cellBuf.Handle, fieldRawBuf.Handle,
+                    fieldPrevBuf.Handle, snakeOutBuf.Handle, cellOutBuf.Handle,
+                    groupX, groupY, groupZ, out computeMs, out readbackMs, report, (uint)report.Capacity);
+                if (result != 0) throw new InvalidOperationException("GPU turn dispatch failed: " + report);
             }
 
             internal void DestroyBuffer(uint handle)

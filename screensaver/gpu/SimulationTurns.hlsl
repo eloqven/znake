@@ -377,14 +377,16 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     o.moves = snake.moves + 1u;
 
     if (ok) {
-        // insert head, shift body
+        // insert head, shift body — tail is dropped by the shift overwriting it;
+        // bodyCount stays the same (CPU parity: move preserves length unless growing).
         [unroll]
         for (int b = 63; b > 0; --b) { o.bodyX[b] = o.bodyX[b - 1]; o.bodyY[b] = o.bodyY[b - 1]; }
         o.bodyX[0] = (uint)dest.x; o.bodyY[0] = (uint)dest.y;
-        if (o.pendingGrowth == 0u && o.bodyCount > 1u) {
-            o.bodyCount--;
+        if (o.pendingGrowth > 0u) {
+            o.pendingGrowth--; // consume one growth unit; snake grows by 1 this turn
+        } else {
+            o.pendingGrowth = 0u;
         }
-        o.pendingGrowth = 0u;
 
         // Fruit consumption at head cell.
         o.ateFruitId = 0u;

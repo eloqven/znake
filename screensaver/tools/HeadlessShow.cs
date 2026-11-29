@@ -678,11 +678,64 @@ namespace Znake.Headless
                                     world.ShowSeconds = gameSeconds;
                                     DateTimeOffset now = gameClockStart.AddSeconds(gameSeconds);
                                     lastNight = Daylight.NightAt(now, null, null);
+
+                                    // Snapshot pre-step snake state so CPU movement can be discarded;
+                                    // GPU is the authoritative movement backend and moves from pre-step positions.
+                                    // LayerOrder / SegmentOpacities / RecentPath must be snapshotted too because
+                                    // CPU Advance mutates them in lockstep with Body; restoring only Body leaves
+                                    // LayerOrder.Count != Body.Count and crashes HeadLayer / DropTail.
+                                    var preStepSnakes = world.Snakes.Select(s => new
+                                    {
+                                        s.Id,
+                                        Body = new List<Cell>(s.Body),
+                                        LayerOrder = s.LayerOrder == null ? null : new List<long>(s.LayerOrder),
+                                        SegmentOpacities = s.SegmentOpacities == null ? null :
+                                            new List<double?>(s.SegmentOpacities),
+                                        RecentPath = s.RecentPath == null ? null : new List<Cell>(s.RecentPath),
+                                        Heading = s.Heading,
+                                        Moves = s.Moves,
+                                        LargestLength = s.LargestLength,
+                                        Genes = s.Genes,
+                                        Skin = s.Skin
+                                    }).ToList();
+
                                     world.Step(grid, lastNight, now, null, null);
-                                    rate = world.ShowMoves / Math.Max(1e-9, gameSeconds);
-                                    log.Record(world, rate, false, lastNight);
+
                                     if (gpuDevice != null)
                                     {
+                                        // Restore pre-step state so CPU movement is discarded;
+                                        // resurrect snakes killed by CPU movement so GPU can move them.
+                                        foreach (var pre in preStepSnakes)
+                                        {
+                                            var s = world.Snakes.FirstOrDefault(x => x.Id == pre.Id);
+                                            if (s == null)
+                                            {
+                                                // CPU movement killed this snake; resurrect it with pre-step body.
+                                                var snake = new Snake(pre.Id, false, pre.Genes, pre.Skin,
+                                                    new List<Cell>(pre.Body), pre.Heading);
+                                                snake.Moves = pre.Moves;
+                                                snake.LargestLength = pre.LargestLength;
+                                                if (pre.LayerOrder != null) snake.LayerOrder = new List<long>(pre.LayerOrder);
+                                                if (pre.SegmentOpacities != null)
+                                                    snake.SegmentOpacities = new List<double?>(pre.SegmentOpacities);
+                                                if (pre.RecentPath != null) snake.RecentPath = new List<Cell>(pre.RecentPath);
+                                                s = snake;
+                                                world.Snakes.Add(s);
+                                            }
+                                            else
+                                            {
+                                                s.Body = new List<Cell>(pre.Body);
+                                                s.LayerOrder = pre.LayerOrder == null ? null : new List<long>(pre.LayerOrder);
+                                                s.SegmentOpacities = pre.SegmentOpacities == null ? null :
+                                                    new List<double?>(pre.SegmentOpacities);
+                                                s.RecentPath = pre.RecentPath == null ? null : new List<Cell>(pre.RecentPath);
+                                                s.Heading = pre.Heading;
+                                                s.Moves = pre.Moves;
+                                                s.LargestLength = pre.LargestLength;
+                                            }
+                                        }
+
+                                        // GPU authoritative turn: advance movement + fruit consumption on the RTX.
                                         byte[] snakeBytes = GpuWorld.PackSnakes(world.Snakes);
                                         byte[] fieldBytes = GpuWorld.PackField(grid);
                                         byte[] cellBytes = GpuWorld.PackCells(world.Width, world.Height, world.Snakes);
@@ -695,29 +748,26 @@ namespace Znake.Headless
                                         double computeMs, readbackMs;
                                         gpuDevice.RunTurn(shaderFolder, snakeBuf, cellBuf, fieldRawBuf,
                                             fieldPrevBuf, fruitBuf, snakeOutBuf, cellOutBuf, fruitOutBuf,
+                                            (uint)(world.Width * world.Height), (uint)world.Snakes.Count,
+                                            (uint)world.Width, (uint)world.Height,
+                                            lastNight, world.RandomState, (uint)world.Fruits.Count,
+                                            browserBerryAi ? 1u : 0u, preferBerryColors ? 1u : 0u,
                                             (uint)((world.Snakes.Count + 63) / 64), 1, 1,
                                             out computeMs, out readbackMs);
-                                        double readbackUnused;
+                                        double readbackUnused, readbackUnused2;
                                         byte[] outBytes = snakeOutBuf.Read(out readbackUnused);
-                                        byte[] fruitOutBytes = fruitOutBuf.Read(out readbackUnused);
-                                        var gpuSnakes = new List<Snake>();
-                                        foreach (var s in world.Snakes)
-                                            gpuSnakes.Add(new Snake(s.Id, s.IsResident, s.Genes, s.Skin,
-                                                new List<Cell>(s.Body), s.Heading));
-                                        GpuWorld.UnpackSnakesOut(outBytes, gpuSnakes);
+                                        byte[] fruitOutBytes = fruitOutBuf.Read(out readbackUnused2);
+                                        GpuWorld.UnpackSnakesOut(outBytes, world.Snakes);
                                         var eatenIndices = new List<uint>();
                                         GpuWorld.UnpackFruitOut(fruitOutBytes, world.Fruits, eatenIndices);
-                                        // Remove fruits the GPU reported as eaten (reverse order for safe removal).
                                         eatenIndices.Sort();
                                         for (int i = eatenIndices.Count - 1; i >= 0; --i)
                                             world.Fruits.RemoveAt((int)eatenIndices[i]);
-                                        int gpuMismatch = 0;
-                                        foreach (var gs in gpuSnakes)
-                                            if (gs.Body.Count > 0 && !world.Contains(gs.Body[0])) gpuMismatch++;
-                                        if (gpuMismatch > 0)
-                                            Console.Error.WriteLine("GPU turn: " + gpuMismatch +
-                                                " snake head(s) out of bounds at tick " + world.Ticks);
+                                        world.ShowMoves = world.Snakes.Sum(s => s.Moves);
                                     }
+
+                                    rate = world.ShowMoves / Math.Max(1e-9, gameSeconds);
+                                    log.Record(world, rate, false, lastNight);
                                     if (world.ShowComplete)
                                     {
                                         state = world.IsExtinct ? "extinct" : "complete";

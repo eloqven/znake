@@ -62,6 +62,12 @@ namespace Znake.Gpu
         private static extern int CreateComputeShader(string source, string entry, string target, out uint handle,
             [MarshalAs(UnmanagedType.LPWStr)] [Out] StringBuilder report, uint reportCapacity);
 
+        [DllImport(Dll, EntryPoint = "ZnakeGpuSetTurnParams", ExactSpelling = true,
+            CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int NativeSetTurnParams(uint cellCount, uint snakeCount, uint width, uint height,
+            double night, uint randomState, uint fruitCount, uint browserBerryAi, uint preferBerryColors,
+            [MarshalAs(UnmanagedType.LPWStr)] [Out] StringBuilder report, uint reportCapacity);
+
         [DllImport(Dll, EntryPoint = "ZnakeGpuRunTurn", ExactSpelling = true,
             CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)]
         private static extern int NativeRunTurn(uint shaderHandle, uint snakeHandle, uint cellHandle,
@@ -78,6 +84,35 @@ namespace Znake.Gpu
             internal uint VendorId { get; private set; }
             internal uint DeviceId { get; private set; }
             internal readonly Dictionary<uint, GpuBuffer> Buffers = new Dictionary<uint, GpuBuffer>();
+                private uint? turnShaderHandle; // cached compiled turn shader
+
+            // TurnParams mirrors the HLSL cbuffer in SimulationTurns.hlsl (48 bytes, 16-byte aligned).
+            [StructLayout(LayoutKind.Sequential)]
+            private struct TurnParamsCs
+            {
+                public uint cellCount;
+                public uint snakeCount;
+                public uint width;
+                public uint height;
+                public double night;
+                public uint randomState;
+                public uint fruitCount;
+                public uint browserBerryAi;
+                public uint preferBerryColors;
+                public uint pad0;
+                public uint pad1;
+            }
+
+            internal void SetTurnParams(uint cellCount, uint snakeCount, uint width, uint height,
+                double night, uint randomState, uint fruitCount, uint browserBerryAi, uint preferBerryColors)
+            {
+                if (disposed) throw new ObjectDisposedException("Device");
+                var report = new StringBuilder(1024);
+                int result = NativeSetTurnParams(cellCount, snakeCount, width, height,
+                    night, randomState, fruitCount, browserBerryAi, preferBerryColors,
+                    report, (uint)report.Capacity);
+                if (result != 0) throw new InvalidOperationException("GPU turn params failed: " + report);
+            }
 
             internal Device(string adapterName)
             {
@@ -123,9 +158,15 @@ namespace Znake.Gpu
             internal void RunTurn(string shaderFolder, GpuBuffer snakeBuf, GpuBuffer cellBuf,
                 GpuBuffer fieldRawBuf, GpuBuffer fieldPrevBuf, GpuBuffer fruitBuf,
                 GpuBuffer snakeOutBuf, GpuBuffer cellOutBuf, GpuBuffer fruitOutBuf,
+                uint cellCount, uint snakeCount, uint width, uint height,
+                double night, uint randomState, uint fruitCount,
+                uint browserBerryAi, uint preferBerryColors,
                 uint groupX, uint groupY, uint groupZ, out double computeMs, out double readbackMs)
             {
                 if (disposed) throw new ObjectDisposedException("Device");
+                SetTurnParams(cellCount, snakeCount, width, height,
+                    night, randomState, fruitCount, browserBerryAi, preferBerryColors);
+
                 string mathPath = Path.Combine(shaderFolder, "SimulationMath.hlsli");
                 string turnPath = Path.Combine(shaderFolder, "SimulationTurns.hlsl");
                 if (!File.Exists(mathPath) || !File.Exists(turnPath))
@@ -133,10 +174,19 @@ namespace Znake.Gpu
                 string source = File.ReadAllText(mathPath) + "\n" + File.ReadAllText(turnPath);
 
                 uint shaderHandle;
+                int result;
                 var creport = new StringBuilder(2048);
-                int result = CreateComputeShader(source, "SimTurn", "cs_5_0", out shaderHandle,
-                    creport, (uint)creport.Capacity);
-                if (result != 0) throw new InvalidOperationException("Compute shader compile failed: " + creport);
+                if (!turnShaderHandle.HasValue)
+                {
+                    result = CreateComputeShader(source, "SimTurn", "cs_5_0", out shaderHandle,
+                        creport, (uint)creport.Capacity);
+                    if (result != 0) throw new InvalidOperationException("Compute shader compile failed: " + creport);
+                    turnShaderHandle = shaderHandle;
+                }
+                else
+                {
+                    shaderHandle = turnShaderHandle.Value;
+                }
 
                 result = NativeRunTurn(shaderHandle, snakeBuf.Handle, cellBuf.Handle, fieldRawBuf.Handle,
                     fieldPrevBuf.Handle, fruitBuf.Handle,

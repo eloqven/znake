@@ -33,6 +33,10 @@ wchar_t g_report[1024] = {};
 std::map<UINT, ComPtr<ID3D11ComputeShader>> g_computeShaders;
 UINT g_nextShader = 1;
 
+// TurnParams constant buffer (register b0 in SimulationTurns.hlsl)
+ComPtr<ID3D11Buffer> g_turnParamsBuffer;
+UINT g_turnParamsByteWidth = 0;
+
 void Check(HRESULT result, const char* operation) {
     if (SUCCEEDED(result)) return;
     char message[256];
@@ -288,6 +292,67 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuCreateComputeShader(const c
     }
 }
 
+extern "C" __declspec(dllexport) int __cdecl ZnakeGpuSetTurnParams(
+    UINT cellCount, UINT snakeCount, UINT width, UINT height, double night,
+    UINT randomState, UINT fruitCount, UINT browserBerryAi, UINT preferBerryColors,
+    wchar_t* report, UINT reportCapacity) {
+    if (!report || !reportCapacity) return 1;
+    try {
+        if (!g_device) throw std::runtime_error("The GPU device has not been created.");
+
+        // TurnParams layout matches SimulationTurns.hlsl cbuffer (16-byte aligned, 48 bytes).
+        struct TurnParams {
+            UINT cellCount;
+            UINT snakeCount;
+            UINT width;
+            UINT height;
+            double night;
+            UINT randomState;
+            UINT fruitCount;
+            UINT browserBerryAi;
+            UINT preferBerryColors;
+            UINT pad0;
+            UINT pad1;
+        };
+        static_assert(sizeof(TurnParams) == 48, "TurnParams must be 48 bytes");
+
+        TurnParams params{};
+        params.cellCount = cellCount;
+        params.snakeCount = snakeCount;
+        params.width = width;
+        params.height = height;
+        params.night = night;
+        params.randomState = randomState;
+        params.fruitCount = fruitCount;
+        params.browserBerryAi = browserBerryAi;
+        params.preferBerryColors = preferBerryColors;
+
+        const UINT byteWidth = sizeof(TurnParams);
+        if (!g_turnParamsBuffer || g_turnParamsByteWidth != byteWidth) {
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = byteWidth;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            desc.StructureByteStride = 0;
+            D3D11_SUBRESOURCE_DATA initData{};
+            initData.pSysMem = &params;
+            ComPtr<ID3D11Buffer> cb;
+            Check(g_device->CreateBuffer(&desc, &initData, &cb), "TurnParams constant buffer creation");
+            g_turnParamsBuffer = cb;
+            g_turnParamsByteWidth = byteWidth;
+        } else {
+            g_context->UpdateSubresource(g_turnParamsBuffer.Get(), 0, nullptr, &params, 0, 0);
+            Check(g_device->GetDeviceRemovedReason(), "GPU health check");
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        swprintf_s(report, reportCapacity, L"%hs", error.what());
+        return 1;
+    }
+}
+
 extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
     UINT snakeHandle, UINT cellHandle, UINT fieldRawHandle, UINT fieldPrevHandle,
     UINT fruitHandle,
@@ -330,6 +395,11 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
             ComPtr<ID3D11UnorderedAccessView> view;
             Check(g_device->CreateUnorderedAccessView(b, &desc, &view), "UAV creation");
             uavViews[i] = view.Detach();
+        }
+
+        if (g_turnParamsBuffer) {
+            ID3D11Buffer* cbs[1] = { g_turnParamsBuffer.Get() };
+            g_context->CSSetConstantBuffers(0, 1, cbs);
         }
 
         g_context->CSSetShader(shaderIt->second.Get(), nullptr, 0);

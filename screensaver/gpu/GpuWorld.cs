@@ -42,7 +42,15 @@ namespace Znake.Gpu
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct GpuSnakeOutCs
     {
+        // Must match HLSL GpuSnakeOut in SimulationTurns.hlsl exactly (field order + types).
         public uint id;
+        public uint resident;
+        public fixed double genes[45];
+        public fixed double learned[45];
+        public uint bodyCount;
+        public fixed uint bodyX[64];
+        public fixed uint bodyY[64];
+        public uint heading;
         public double energy;
         public double stress;
         public double speed;
@@ -50,14 +58,11 @@ namespace Znake.Gpu
         public double sprintRemaining;
         public uint moves;
         public uint pendingGrowth;
-        public fixed uint bodyX[64];
-        public fixed uint bodyY[64];
-        public int heading;
-        public uint bodyCount;
+        public double skinR, skinG, skinB;
+        public uint ateFruitId;
+        public uint ateFruit;
         public double highStressSeconds;
         public double recentStressSpike;
-        public fixed double genes[45];
-        public fixed double learned[45];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -217,13 +222,40 @@ namespace Znake.Gpu
                 snake.SprintRemaining = o.sprintRemaining;
                 snake.Moves = (int)o.moves;
                 snake.PendingGrowth = (int)o.pendingGrowth;
-                snake.Heading = o.heading;
+                snake.Heading = (int)o.heading;
                 snake.HighStressSeconds = o.highStressSeconds;
                 snake.RecentStressSpike = o.recentStressSpike;
                 var body = new List<Cell>();
                 for (int b = 0; b < o.bodyCount && b < MaxBody; ++b)
                     body.Add(new Cell((int)o.bodyX[b], (int)o.bodyY[b]));
                 snake.Body = body;
+                snake.LargestLength = Math.Max(snake.LargestLength, body.Count);
+                // RecentPath must be non-empty and consistent with Body (ValidSnake check).
+                snake.RecentPath = new List<Cell>(body);
+                snake.RecentPath.Reverse();
+                // LayerOrder must match Body.Count exactly (ValidSnake check when NextLayerOrder > 0).
+                // The GPU does not output LayerOrder, so regenerate it from Body.Count.
+                if (snake.LayerOrder == null) snake.LayerOrder = new List<long>(body.Count);
+                else snake.LayerOrder.Clear();
+                long order = body.Count;
+                for (int b = body.Count - 1; b >= 0; b--)
+                    snake.LayerOrder.Add(order--);
+                if (snake.SegmentOpacities != null)
+                {
+                    while (snake.SegmentOpacities.Count < body.Count) snake.SegmentOpacities.Add(1.0);
+                    while (snake.SegmentOpacities.Count > body.Count) snake.SegmentOpacities.RemoveAt(snake.SegmentOpacities.Count - 1);
+                    for (int b = 0; b < snake.SegmentOpacities.Count; b++)
+                    {
+                        var op = snake.SegmentOpacities[b];
+                        if (!op.HasValue || op.Value <= 0 || op.Value > 1)
+                            snake.SegmentOpacities[b] = 1.0;
+                    }
+                }
+                if (snake.Energy < 0) snake.Energy = 0;
+                if (snake.Stress < 0) snake.Stress = 0;
+                if (snake.Motion >= 1.0) snake.Motion = 0.99;
+                if (snake.Speed > 50.0) snake.Speed = 50.0;
+                if (snake.Speed < 0) snake.Speed = 0;
             }
         }
 

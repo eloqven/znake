@@ -15,7 +15,7 @@ $env:ZNAKE_GPU_RUNTIME_SOURCE = Join-Path $PSScriptRoot 'SimulationRuntime.cpp'
 $env:ZNAKE_GPU_OUT = $out
 $command = 'call "%ZNAKE_GPU_COMPILER_ENV%" >nul && cd /d "%ZNAKE_GPU_OUT%" && ' +
     'cl /nologo /std:c++17 /W4 /WX /O2 /EHsc /MT /LD "%ZNAKE_GPU_PROBE_SOURCE%" /link /OUT:ZnakeGpuProbe.dll d3d11.lib dxgi.lib d3dcompiler.lib && ' +
-    'cl /nologo /std:c++17 /W4 /WX /O2 /EHsc /MT /LD "%ZNAKE_GPU_RUNTIME_SOURCE%" /link /OUT:ZnakeGpuRuntime.dll d3d11.lib dxgi.lib'
+    'cl /nologo /std:c++17 /W4 /WX /O2 /EHsc /MT /LD "%ZNAKE_GPU_RUNTIME_SOURCE%" /link /OUT:ZnakeGpuRuntime.dll d3d11.lib dxgi.lib d3dcompiler.lib'
 & cmd.exe /d /c $command
 if ($LASTEXITCODE -ne 0) { throw "GPU bridge compilation failed with exit code $LASTEXITCODE." }
 Join-Path $out 'ZnakeGpuProbe.dll'

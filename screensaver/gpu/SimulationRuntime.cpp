@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <cstdio>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -25,6 +27,9 @@ ComPtr<ID3D11DeviceContext> g_context;
 std::map<UINT, BufferSlot> g_buffers;
 UINT g_nextHandle = 1;
 wchar_t g_report[1024] = {};
+
+std::map<UINT, ComPtr<ID3D11ComputeShader>> g_computeShaders;
+UINT g_nextShader = 1;
 
 void Check(HRESULT result, const char* operation) {
     if (SUCCEEDED(result)) return;
@@ -204,4 +209,150 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuAdapterInfo(wchar_t* name, 
     if (vendorId) *vendorId = info.VendorId;
     if (deviceId) *deviceId = info.DeviceId;
     return 0;
+}
+
+namespace {
+template<typename T>
+T ReadQuery(ID3D11DeviceContext* context, ID3D11Query* query) {
+    T data{};
+    const auto deadline = GetTickCount64() + 5000;
+    HRESULT result;
+    while ((result = context->GetData(query, &data, sizeof(data), 0)) == S_FALSE) {
+        if (GetTickCount64() >= deadline) throw std::runtime_error("GPU timing query timed out.");
+        Sleep(1);
+    }
+    Check(result, "GPU timing readback");
+    return data;
+}
+
+double ComputeMilliseconds(ID3D11DeviceContext* context, ID3D11Query* disjoint,
+    ID3D11Query* start, ID3D11Query* end) {
+    const auto timing = ReadQuery<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(context, disjoint);
+    const auto before = ReadQuery<UINT64>(context, start);
+    const auto after = ReadQuery<UINT64>(context, end);
+    if (timing.Disjoint || timing.Frequency == 0 || after < before)
+        throw std::runtime_error("GPU returned invalid timing data.");
+    return (after - before) * 1000.0 / timing.Frequency;
+}
+
+ComPtr<ID3D11Query> Query(ID3D11Device* device, D3D11_QUERY type) {
+    D3D11_QUERY_DESC desc{ type, 0 };
+    ComPtr<ID3D11Query> q;
+    Check(device->CreateQuery(&desc, &q), "Query creation");
+    return q;
+}
+} // namespace
+
+extern "C" __declspec(dllexport) int __cdecl ZnakeGpuCreateComputeShader(const char* source,
+    const char* entry, const char* target, UINT* handleOut) {
+    if (!source || !entry || !target || !handleOut) return 1;
+    try {
+        if (!g_device) throw std::runtime_error("The GPU device has not been created.");
+        ComPtr<ID3DBlob> bytecode, diagnostics;
+        HRESULT hr = D3DCompile(source, strlen(source), entry, nullptr, nullptr,
+            entry, target, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0,
+            &bytecode, &diagnostics);
+        if (FAILED(hr)) {
+            if (diagnostics) {
+                size_t need = 0;
+                mbstowcs_s(&need, g_report, 1024,
+                    static_cast<const char*>(diagnostics->GetBufferPointer()), _TRUNCATE);
+            }
+            throw std::runtime_error("Compute shader compilation failed.");
+        }
+        ComPtr<ID3D11ComputeShader> shader;
+        Check(g_device->CreateComputeShader(bytecode->GetBufferPointer(),
+            bytecode->GetBufferSize(), nullptr, &shader), "Compute shader creation");
+        UINT handle = g_nextShader++;
+        g_computeShaders[handle] = shader;
+        *handleOut = handle;
+        return 0;
+    } catch (const std::exception& error) {
+        swprintf_s(g_report, 1024, L"%hs", error.what());
+        return 1;
+    }
+}
+
+extern "C" __declspec(dllexport) int __cdecl ZnakeGpuRunTurn(UINT shaderHandle,
+    UINT snakeHandle, UINT cellHandle, UINT fieldRawHandle, UINT fieldPrevHandle,
+    UINT snakeOutHandle, UINT cellOutHandle,
+    UINT groupX, UINT groupY, UINT groupZ,
+    double* computeMs, double* readbackMs, wchar_t* report, UINT reportCap) {
+    if (!report || !reportCap) return 1;
+    try {
+        if (!g_device || !g_context) throw std::runtime_error("The GPU device has not been created.");
+        auto shaderIt = g_computeShaders.find(shaderHandle);
+        if (shaderIt == g_computeShaders.end()) throw std::runtime_error("The compute shader handle is unknown.");
+        auto buf = [&](UINT h) -> ID3D11Buffer* {
+            auto it = g_buffers.find(h);
+            if (it == g_buffers.end()) throw std::runtime_error("Unknown GPU buffer handle.");
+            return it->second.buffer.Get();
+        };
+
+        ID3D11Buffer* srvs[4] = { buf(snakeHandle), buf(cellHandle), buf(fieldRawHandle), buf(fieldPrevHandle) };
+        ID3D11ShaderResourceView* srvViews[4];
+        for (int i = 0; i < 4; ++i) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC desc{}; desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+            desc.Buffer.NumElements = 1; // structured buffer: elements counted by stride 1
+            // StructuredBuffer SRV: use byte-width / 1 elements. Recreate view per bind is costly;
+            // instead create views lazily. Here we create simple SRVs.
+            ID3D11Buffer* b = srvs[i];
+            D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd);
+            desc.Buffer.NumElements = bd.ByteWidth; // stride-1 byte buffer
+            ComPtr<ID3D11ShaderResourceView> view;
+            Check(g_device->CreateShaderResourceView(b, &desc, &view), "SRV creation");
+            srvViews[i] = view.Detach();
+        }
+
+        ID3D11Buffer* uavs[2] = { buf(snakeOutHandle), buf(cellOutHandle) };
+        ID3D11UnorderedAccessView* uavViews[2];
+        for (int i = 0; i < 2; ++i) {
+            ID3D11Buffer* b = uavs[i];
+            D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd);
+            D3D11_UNORDERED_ACCESS_VIEW_DESC desc{}; desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            desc.Buffer.NumElements = bd.ByteWidth;
+            ComPtr<ID3D11UnorderedAccessView> view;
+            Check(g_device->CreateUnorderedAccessView(b, &desc, &view), "UAV creation");
+            uavViews[i] = view.Detach();
+        }
+
+        g_context->CSSetShader(shaderIt->second.Get(), nullptr, 0);
+        g_context->CSSetShaderResources(0, 4, srvViews);
+        g_context->CSSetUnorderedAccessViews(0, 2, uavViews, nullptr);
+
+        auto disjoint = Query(g_device.Get(), D3D11_QUERY_TIMESTAMP_DISJOINT);
+        auto start = Query(g_device.Get(), D3D11_QUERY_TIMESTAMP);
+        auto end = Query(g_device.Get(), D3D11_QUERY_TIMESTAMP);
+        g_context->Begin(disjoint.Get());
+        g_context->End(start.Get());
+        g_context->Dispatch(groupX, groupY, groupZ);
+        g_context->End(end.Get());
+        g_context->End(disjoint.Get());
+
+        ID3D11ShaderResourceView* nullSrvs[4] = { nullptr, nullptr, nullptr, nullptr };
+        ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
+        g_context->CSSetShaderResources(0, 4, nullSrvs);
+        g_context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+        g_context->CSSetShader(nullptr, nullptr, 0);
+        for (int i = 0; i < 4; ++i) if (srvViews[i]) srvViews[i]->Release();
+        for (int i = 0; i < 2; ++i) if (uavViews[i]) uavViews[i]->Release();
+
+        if (computeMs) *computeMs = ComputeMilliseconds(g_context.Get(), disjoint.Get(), start.Get(), end.Get());
+
+        // Read back snakeOut and cellOut (host explicitly ZnakeGpuReadBuffer's them later;
+        // here we just touch them to confirm residency and report timing).
+        UINT snakeByteWidth = 0, cellByteWidth = 0;
+        if (ZnakeGpuBufferByteWidth(snakeOutHandle, &snakeByteWidth) != 0) throw std::runtime_error("snakeOut width");
+        if (ZnakeGpuBufferByteWidth(cellOutHandle, &cellByteWidth) != 0) throw std::runtime_error("cellOut width");
+        std::vector<uint8_t> snakeData(snakeByteWidth), cellData(cellByteWidth);
+        double r1 = ReadbackMs(g_device.Get(), g_context.Get(), buf(snakeOutHandle), snakeData.data());
+        double r2 = ReadbackMs(g_device.Get(), g_context.Get(), buf(cellOutHandle), cellData.data());
+        if (readbackMs) *readbackMs = r1 + r2;
+
+        Check(g_device->GetDeviceRemovedReason(), "GPU health check");
+        return 0;
+    } catch (const std::exception& error) {
+        swprintf_s(report, reportCap, L"%hs", error.what());
+        return 1;
+    }
 }

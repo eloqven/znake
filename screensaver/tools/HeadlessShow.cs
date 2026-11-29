@@ -695,6 +695,7 @@ namespace Znake.Headless
                                         Heading = s.Heading,
                                         Moves = s.Moves,
                                         LargestLength = s.LargestLength,
+                                        Entering = s.Entering,
                                         Genes = s.Genes,
                                         Skin = s.Skin
                                     }).ToList();
@@ -715,6 +716,7 @@ namespace Znake.Headless
                                                     new List<Cell>(pre.Body), pre.Heading);
                                                 snake.Moves = pre.Moves;
                                                 snake.LargestLength = pre.LargestLength;
+                                                snake.Entering = pre.Entering || !pre.Body.All(world.Contains);
                                                 if (pre.LayerOrder != null) snake.LayerOrder = new List<long>(pre.LayerOrder);
                                                 if (pre.SegmentOpacities != null)
                                                     snake.SegmentOpacities = new List<double?>(pre.SegmentOpacities);
@@ -725,6 +727,10 @@ namespace Znake.Headless
                                             else
                                             {
                                                 s.Body = new List<Cell>(pre.Body);
+                                                // Entering must be true if any body cell is outside the grid,
+                                                // otherwise ValidSnake fails for entering snakes whose head
+                                                // has entered but body is still outside.
+                                                s.Entering = pre.Entering || !s.Body.All(world.Contains);
                                                 s.LayerOrder = pre.LayerOrder == null ? null : new List<long>(pre.LayerOrder);
                                                 s.SegmentOpacities = pre.SegmentOpacities == null ? null :
                                                     new List<double?>(pre.SegmentOpacities);
@@ -759,7 +765,8 @@ namespace Znake.Headless
                                         byte[] fruitOutBytes = fruitOutBuf.Read(out readbackUnused2);
                                         GpuWorld.UnpackSnakesOut(outBytes, world.Snakes);
                                         var eatenIndices = new List<uint>();
-                                        GpuWorld.UnpackFruitOut(fruitOutBytes, world.Fruits, eatenIndices);
+                                        var antifruitIndices = new List<uint>();
+                                        GpuWorld.UnpackFruitOut(fruitOutBytes, world.Fruits, eatenIndices, antifruitIndices);
                                         eatenIndices.Sort();
                                         for (int i = eatenIndices.Count - 1; i >= 0; --i)
                                             world.Fruits.RemoveAt((int)eatenIndices[i]);

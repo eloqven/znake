@@ -43,6 +43,8 @@ namespace Znake.Gpu
     internal unsafe struct GpuSnakeOutCs
     {
         // Must match HLSL GpuSnakeOut in SimulationTurns.hlsl exactly (field order + types).
+        // Padding field antifruitPad keeps double alignment (C# SequentialLayout pads before doubles;
+        // HLSL structured buffers are tightly packed, so both sides must match).
         public uint id;
         public uint resident;
         public fixed double genes[45];
@@ -61,6 +63,8 @@ namespace Znake.Gpu
         public double skinR, skinG, skinB;
         public uint ateFruitId;
         public uint ateFruit;
+        public uint antifruit;
+        public uint antifruitPad;
         public double highStressSeconds;
         public double recentStressSpike;
     }
@@ -83,6 +87,7 @@ namespace Znake.Gpu
         public double toneR, toneG, toneB;
         public double remaining;
         public uint vineId;
+        public uint antifruit;          // 1 if antifruit (poisonous to non-matching snakes)
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -90,11 +95,53 @@ namespace Znake.Gpu
     {
         public uint fruitId;
         public uint eaten;
+        public uint antifruit;
+    }
+
+    // ---- Vine structs (must match HLSL GpuVine / GpuVineOut exactly) ----
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct GpuVineCs
+    {
+        public uint id;
+        public fixed double genes[45];
+        public double fruitColorR, fruitColorG, fruitColorB;
+        public double nextFruitIn;
+        public uint squareCount;
+        public fixed uint squareX[64];
+        public fixed uint squareY[64];
+        public fixed double squareToneR[64];
+        public fixed double squareToneG[64];
+        public fixed double squareToneB[64];
+        public fixed double squareNutrients[64];
+        public fixed double squarePeak[64];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct GpuVineOutCs
+    {
+        public uint id;
+        public uint squareCount;
+        public fixed uint squareX[64];
+        public fixed uint squareY[64];
+        public fixed double squareToneR[64];
+        public fixed double squareToneG[64];
+        public fixed double squareToneB[64];
+        public fixed double squareNutrients[64];
+        public fixed double squarePeak[64];
+        public double fruitColorR, fruitColorG, fruitColorB;
+        public double nextFruitIn;
+        public uint spawnedFruitId;
+        public uint spawnedFruitX, spawnedFruitY;
+        public double spawnedFruitToneR, spawnedFruitToneG, spawnedFruitToneB;
+        public uint spawnedSnake;
+        public uint spawnedSnakeX, spawnedSnakeY, spawnedSnakeHeading;
     }
 
     internal static class GpuWorld
     {
         internal const int MaxBody = 64;
+        internal const int MaxVineSquares = 64;
         internal const int GeneCount = 45;
 
         internal static unsafe byte[] PackSnakes(IList<Snake> snakes)
@@ -186,6 +233,7 @@ namespace Znake.Gpu
                 g.toneB = fruit.Tone.B;
                 g.remaining = fruit.Remaining;
                 g.vineId = (uint)fruit.VineId;
+                g.antifruit = fruit.Antifruit ? 1u : 0u;
                 arr[f] = g;
             }
             return StructArrayToBytes(arr);
@@ -194,17 +242,21 @@ namespace Znake.Gpu
         internal static byte[] PackFruitOut(int count)
         {
             var arr = new GpuFruitOutCs[count];
-            for (int f = 0; f < count; ++f) { arr[f].fruitId = 0u; arr[f].eaten = 0u; }
+            for (int f = 0; f < count; ++f) { arr[f].fruitId = 0u; arr[f].eaten = 0u; arr[f].antifruit = 0u; }
             return StructArrayToBytes(arr);
         }
 
-        internal static void UnpackFruitOut(byte[] data, IList<Fruit> fruits, IList<uint> eatenIndices)
+        internal static void UnpackFruitOut(byte[] data, IList<Fruit> fruits, IList<uint> eatenIndices, IList<uint> antifruitIndices)
         {
             var outs = BytesToStructArray<GpuFruitOutCs>(data);
             for (int f = 0; f < outs.Length && f < fruits.Count; ++f)
             {
                 if (outs[f].eaten != 0u)
+                {
                     eatenIndices.Add((uint)f);
+                    if (outs[f].antifruit != 0u)
+                        antifruitIndices.Add((uint)f);
+                }
             }
         }
 
@@ -225,6 +277,7 @@ namespace Znake.Gpu
                 snake.Heading = (int)o.heading;
                 snake.HighStressSeconds = o.highStressSeconds;
                 snake.RecentStressSpike = o.recentStressSpike;
+                // o.antifruit: GPU-reported antifruit consumption; caller applies effect.
                 var body = new List<Cell>();
                 for (int b = 0; b < o.bodyCount && b < MaxBody; ++b)
                     body.Add(new Cell((int)o.bodyX[b], (int)o.bodyY[b]));
@@ -256,6 +309,79 @@ namespace Znake.Gpu
                 if (snake.Motion >= 1.0) snake.Motion = 0.99;
                 if (snake.Speed > 50.0) snake.Speed = 50.0;
                 if (snake.Speed < 0) snake.Speed = 0;
+            }
+        }
+
+        internal static unsafe byte[] PackVines(IList<Vine> vines)
+        {
+            var arr = new GpuVineCs[vines.Count];
+            for (int v = 0; v < vines.Count; ++v)
+            {
+                var vine = vines[v];
+                var g = new GpuVineCs();
+                g.id = (uint)vine.Id;
+                for (int i = 0; i < GeneCount; ++i) g.genes[i] = vine.Genes[(Gene)i];
+                g.fruitColorR = vine.FruitColor.R;
+                g.fruitColorG = vine.FruitColor.G;
+                g.fruitColorB = vine.FruitColor.B;
+                g.nextFruitIn = vine.NextFruitIn;
+                g.squareCount = (uint)vine.Squares.Count;
+                for (int b = 0; b < MaxVineSquares; ++b)
+                {
+                    if (b < vine.Squares.Count)
+                    {
+                        var sq = vine.Squares[b];
+                        g.squareX[b] = (uint)sq.Position.X;
+                        g.squareY[b] = (uint)sq.Position.Y;
+                        g.squareToneR[b] = sq.Tone.R;
+                        g.squareToneG[b] = sq.Tone.G;
+                        g.squareToneB[b] = sq.Tone.B;
+                        g.squareNutrients[b] = sq.Nutrients;
+                        g.squarePeak[b] = sq.Peak;
+                    }
+                    else
+                    {
+                        g.squareX[b] = 0u; g.squareY[b] = 0u;
+                        g.squareToneR[b] = 0; g.squareToneG[b] = 0; g.squareToneB[b] = 0;
+                        g.squareNutrients[b] = 0; g.squarePeak[b] = 0;
+                    }
+                }
+                arr[v] = g;
+            }
+            return StructArrayToBytes(arr);
+        }
+
+        // Simple result structs for C# 4.0 compatibility (no named tuples).
+        internal struct SpawnedFruit { public long VineId; public uint X, Y; public double ToneR, ToneG, ToneB; }
+        internal struct SpawnedSnake { public long VineId; public uint X, Y, Heading; }
+
+        internal static unsafe void UnpackVinesOut(byte[] data, IList<Vine> vines,
+            out List<SpawnedFruit> spawnedFruits, out List<SpawnedSnake> spawnedSnakes)
+        {
+            spawnedFruits = new List<SpawnedFruit>();
+            spawnedSnakes = new List<SpawnedSnake>();
+            var outs = BytesToStructArray<GpuVineOutCs>(data);
+            for (int v = 0; v < vines.Count && v < outs.Length; ++v)
+            {
+                var o = outs[v];
+                var vine = vines[v];
+                vine.Squares.Clear();
+                for (uint b = 0; b < o.squareCount && b < 64; ++b)
+                {
+                    vine.Squares.Add(new VineSquare(
+                        new Cell((int)o.squareX[b], (int)o.squareY[b]),
+                        new Rgb(o.squareToneR[b], o.squareToneG[b], o.squareToneB[b]),
+                        o.squareNutrients[b]));
+                    vine.Squares[vine.Squares.Count - 1].Peak = o.squarePeak[b];
+                }
+                vine.NextFruitIn = o.nextFruitIn;
+                vine.FruitColor = new Rgb(o.fruitColorR, o.fruitColorG, o.fruitColorB);
+
+                if (o.spawnedFruitId != 0u)
+                    spawnedFruits.Add(new SpawnedFruit { VineId = vine.Id, X = o.spawnedFruitX, Y = o.spawnedFruitY,
+                        ToneR = o.spawnedFruitToneR, ToneG = o.spawnedFruitToneG, ToneB = o.spawnedFruitToneB });
+                if (o.spawnedSnake != 0u)
+                    spawnedSnakes.Add(new SpawnedSnake { VineId = vine.Id, X = o.spawnedSnakeX, Y = o.spawnedSnakeY, Heading = o.spawnedSnakeHeading });
             }
         }
 

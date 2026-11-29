@@ -12,6 +12,7 @@ struct GpuFruit {
     double toneR, toneG, toneB;
     double remaining;
     uint  vineId;
+    uint  antifruit;          // 1 if antifruit (poisonous to non-matching snakes)
 };
 
 struct GpuCell {
@@ -61,6 +62,8 @@ struct GpuSnakeOut {
     double skinR, skinG, skinB;
     uint  ateFruitId;        // 0 = none; 1-based fruit index+1
     uint  ateFruit;          // 1 if this snake ate a fruit this turn
+    uint  antifruit;         // 1 if antifruit was consumed this turn
+    uint  antifruitPad;      // padding: keep double alignment in C# struct
     double highStressSeconds;
     double recentStressSpike;
 };
@@ -75,13 +78,63 @@ struct GpuCellOut {
 struct GpuFruitOut {
     uint  fruitId;
     uint  eaten;             // 1 if consumed this turn
+    uint  antifruit;         // 1 if antifruit was consumed
 };
+
+// ---- Vine structs ----
+// One vine per input entry; square arrays are fixed at MaxVineSquares = 64.
+static const uint MaxVineSquares = 64;
+
+struct GpuVine {
+    uint  id;
+    double genes[45];
+    double fruitColorR, fruitColorG, fruitColorB;
+    double nextFruitIn;
+    uint  squareCount;
+    uint  squareX[MaxVineSquares];
+    uint  squareY[MaxVineSquares];
+    double squareToneR[MaxVineSquares];
+    double squareToneG[MaxVineSquares];
+    double squareToneB[MaxVineSquares];
+    double squareNutrients[MaxVineSquares];
+    double squarePeak[MaxVineSquares];
+};
+
+struct GpuVineOut {
+    uint  id;
+    uint  squareCount;
+    uint  squareX[MaxVineSquares];
+    uint  squareY[MaxVineSquares];
+    double squareToneR[MaxVineSquares];
+    double squareToneG[MaxVineSquares];
+    double squareToneB[MaxVineSquares];
+    double squareNutrients[MaxVineSquares];
+    double squarePeak[MaxVineSquares];
+    double fruitColorR, fruitColorG, fruitColorB;
+    double nextFruitIn;
+    uint  spawnedFruitId;     // 0 = none; new fruit id from vine
+    uint  spawnedFruitX, spawnedFruitY;
+    double spawnedFruitToneR, spawnedFruitToneG, spawnedFruitToneB;
+    uint  spawnedSnake;       // 1 if empty vine birthed a snake this turn
+    uint  spawnedSnakeX, spawnedSnakeY;
+    uint  spawnedSnakeHeading;
+};
+
+// Buffer bindings (added to the existing register block).
+StructuredBuffer<GpuVine>   g_vines    : register(t5);
+RWStructuredBuffer<GpuVineOut> g_vineOut : register(u3);
+
+// Antifruit flag on GpuFruit (add antifruit field).
+// GpuFruit already has vineId; we add antifruit after it.
+// (C# GpuFruitCs must match: id, posX, posY, toneR/G/B, remaining, vineId, antifruit)
 
 cbuffer TurnParams : register(b0) {
     uint cellCount;
     uint snakeCount;
+    uint vineCount;
     uint width, height;
     double night;
+    double vineShrinkRate;
     uint randomState;
     uint fruitCount;
     uint browserBerryAi;
@@ -220,6 +273,8 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     o.recentStressSpike = snake.recentStressSpike;
     o.ateFruitId = 0u;
     o.ateFruit = 0u;
+    o.antifruit = 0u;
+    o.antifruitPad = 0u;
 
     ZnakeRng rng = ZnakeRngCreate(randomState + s * 7919u + 1u); // per-snake stream
 
@@ -398,6 +453,7 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
                 o.ateFruitId = (uint)(browserBerryTargetIdx + 1u); // 1-based index+1
                 o.ateFruit = 1u;
                 o.energy += 1.0; // placeholder energy award; full port later
+                if (fr.antifruit != 0u) o.antifruit = 1u; // mark antifruit consumed
             }
         }
     } else {
@@ -427,10 +483,151 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
         GpuFruitOut fo;
         fo.fruitId = o.ateFruitId - 1u; // back to 0-based
         fo.eaten = 1u;
+        fo.antifruit = o.antifruit;
         g_fruitOut[s] = fo;
     } else {
         GpuFruitOut fo;
-        fo.fruitId = 0u; fo.eaten = 0u;
+        fo.fruitId = 0u; fo.eaten = 0u; fo.antifruit = 0u;
         g_fruitOut[s] = fo;
     }
+}
+
+// ---- Vine decay (CPU Ecology.Advance vine port) ----
+// Runs one thread per vine (s >= snakeCount in combined dispatch).
+// Decays square nutrients, removes empty squares, spawns fruit/snake.
+
+static double VineDecayRate(double genes45, double night, uint fruitCountForVine) {
+    // Gene.ColorDrift = index 10 (from CPU Genome), Gene.StressCapacity = index 43
+    double colorDrift = ZnakeSigned(genes45); // caller passes gene value directly
+    double rate = 0.005 + 0.024 * colorDrift;
+    double protection = (fruitCountForVine >= 2) ? (1.45 + 3.6 * ZnakeSigned(genes45)) : 1.0;
+    return rate / protection;
+}
+
+static double FruitNutrients = 1.0;
+static double MinimumSquareNutrients = 0.00005;
+static double VineDeathSnakeChance = 1.0 / 987.0;
+
+[numthreads(64, 1, 1)]
+void SimVineDecay(uint3 id : SV_DispatchThreadID) {
+    uint v = id.x;
+    if (v >= vineCount) return;
+
+    GpuVine vine = g_vines[v];
+    GpuVineOut o;
+    o.id = vine.id;
+    o.squareCount = vine.squareCount;
+    for (uint sq = 0; sq < MaxVineSquares; ++sq) {
+        o.squareX[sq] = vine.squareX[sq];
+        o.squareY[sq] = vine.squareY[sq];
+        o.squareToneR[sq] = vine.squareToneR[sq];
+        o.squareToneG[sq] = vine.squareToneG[sq];
+        o.squareToneB[sq] = vine.squareToneB[sq];
+        o.squareNutrients[sq] = vine.squareNutrients[sq];
+        o.squarePeak[sq] = vine.squarePeak[sq];
+    }
+    o.fruitColorR = vine.fruitColorR;
+    o.fruitColorG = vine.fruitColorG;
+    o.fruitColorB = vine.fruitColorB;
+    o.nextFruitIn = vine.nextFruitIn;
+    o.spawnedFruitId = 0u;
+    o.spawnedFruitX = 0u; o.spawnedFruitY = 0u;
+    o.spawnedFruitToneR = 0; o.spawnedFruitToneG = 0; o.spawnedFruitToneB = 0;
+    o.spawnedSnake = 0u;
+    o.spawnedSnakeX = 0u; o.spawnedSnakeY = 0u; o.spawnedSnakeHeading = 0u;
+
+    // Decay rate (simplified: no per-vine fruit count on GPU yet).
+    double decay = VineDecayRate(vine.genes[10], night, 0u) * 1.0 * vineShrinkRate;
+    // Note: seconds folded into vineShrinkRate by the host.
+
+    // Track removed squares (last 2 for snake birth).
+    uint lastSquare1X = 0u, lastSquare1Y = 0u;
+    uint lastSquare2X = 0u, lastSquare2Y = 0u;
+    bool hasLast1 = false, hasLast2 = false;
+
+    // Decay each square.
+    uint writeIdx = 0;
+    for (uint dq = 0; dq < vine.squareCount; ++dq) {
+        double nutrients = o.squareNutrients[dq] - o.squarePeak[dq] * decay;
+        if (nutrients <= MinimumSquareNutrients) {
+            // Square removed - remember last 2 positions.
+            if (hasLast1) { lastSquare2X = lastSquare1X; lastSquare2Y = lastSquare1Y; hasLast2 = true; }
+            lastSquare1X = o.squareX[dq]; lastSquare1Y = o.squareY[dq]; hasLast1 = true;
+        } else {
+            // Keep square with updated nutrients.
+            o.squareX[writeIdx] = o.squareX[dq];
+            o.squareY[writeIdx] = o.squareY[dq];
+            o.squareToneR[writeIdx] = o.squareToneR[dq];
+            o.squareToneG[writeIdx] = o.squareToneG[dq];
+            o.squareToneB[writeIdx] = o.squareToneB[dq];
+            o.squareNutrients[writeIdx] = nutrients;
+            o.squarePeak[writeIdx] = o.squarePeak[dq];
+            writeIdx++;
+        }
+    }
+    o.squareCount = writeIdx;
+
+    // Empty vine: 1-in-987 chance to spawn a snake from last 2 squares.
+    if (o.squareCount == 0 && hasLast1 && hasLast2) {
+        ZnakeRng rng = ZnakeRngCreate(randomState + vineCount * 7919u + v + 1u);
+        if (ZnakeRngNext(rng) < VineDeathSnakeChance) {
+            o.spawnedSnake = 1u;
+            o.spawnedSnakeX = lastSquare1X;
+            o.spawnedSnakeY = lastSquare1Y;
+            // Heading from square1 -> square2 direction.
+            int dx = (int)lastSquare2X - (int)lastSquare1X;
+            int dy = (int)lastSquare2Y - (int)lastSquare1Y;
+            uint heading = 0u;
+            if (dx == 1 && dy == 0) heading = 0u;
+            else if (dx == 0 && dy == 1) heading = 1u;
+            else if (dx == -1 && dy == 0) heading = 2u;
+            else if (dx == 0 && dy == -1) heading = 3u;
+            o.spawnedSnakeHeading = heading;
+        }
+    }
+
+    // Fruit spawning.
+    if (o.squareCount > 0) {
+        o.nextFruitIn -= 1.0; // one step
+        if (o.nextFruitIn <= 0.0) {
+            double capacity = ZnakeSigned(vine.genes[43]); // Gene.StressCapacity
+            o.nextFruitIn = 2.0 + 4.0 * (1.0 - ZnakeUnit(capacity));
+            double stock = 0.0;
+            for (uint tq = 0; tq < o.squareCount; ++tq) stock += o.squareNutrients[tq];
+            if (stock >= FruitNutrients) {
+                // Spawn fruit at first square position.
+                o.spawnedFruitId = vine.id; // temp id, host assigns real id
+                o.spawnedFruitX = o.squareX[0];
+                o.spawnedFruitY = o.squareY[0];
+                o.spawnedFruitToneR = o.fruitColorR;
+                o.spawnedFruitToneG = o.fruitColorG;
+                o.spawnedFruitToneB = o.fruitColorB;
+                // Reduce square nutrients.
+                double remaining = (stock - FruitNutrients) / stock;
+                for (uint rq = 0; rq < o.squareCount; ++rq) {
+                    o.squareNutrients[rq] *= remaining;
+                    if (o.squareNutrients[rq] <= MinimumSquareNutrients) {
+                        // Square consumed - remove by not copying (handled by compaction below).
+                    }
+                }
+                // Recompact squares after fruit consumption.
+                uint writeIdx2 = 0;
+                for (uint cq = 0; cq < o.squareCount; ++cq) {
+                    if (o.squareNutrients[cq] > MinimumSquareNutrients) {
+                        o.squareX[writeIdx2] = o.squareX[cq];
+                        o.squareY[writeIdx2] = o.squareY[cq];
+                        o.squareToneR[writeIdx2] = o.squareToneR[cq];
+                        o.squareToneG[writeIdx2] = o.squareToneG[cq];
+                        o.squareToneB[writeIdx2] = o.squareToneB[cq];
+                        o.squareNutrients[writeIdx2] = o.squareNutrients[cq];
+                        o.squarePeak[writeIdx2] = o.squarePeak[cq];
+                        writeIdx2++;
+                    }
+                }
+                o.squareCount = writeIdx2;
+            }
+        }
+    }
+
+    g_vineOut[v] = o;
 }

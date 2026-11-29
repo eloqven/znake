@@ -145,7 +145,15 @@ namespace Znake
         {
             return gene > Gene.Length13 && gene != Gene.LearningOffset && gene != Gene.NightBoost &&
                 gene != Gene.VisionRadius && gene != Gene.FruitSurge && gene != Gene.MovementDrive &&
-                gene != Gene.TailGrowthWindow;
+                gene != Gene.TailGrowthWindow && gene != Gene.MovementCostMultiplier;
+        }
+
+        internal double ManeuverUnitCost(double night, bool track = false)
+        {
+            double baseCost = track ? Express(Gene.ManeuverCost, night) : EffectiveGene(Gene.ManeuverCost, night);
+            double multiplier = track ? Express(Gene.MovementCostMultiplier, night) : EffectiveGene(Gene.MovementCostMultiplier, night);
+            double lengthFactor = Math.Pow(0.4, Math.Max(0, 5 - Body.Count));
+            return Math.Min(Numbers.ArithmeticHeadroom, baseCost * lengthFactor * Math.Max(0, multiplier));
         }
 
         internal void ActivateGene(Gene gene) { activeGenes |= 1UL << (int)gene; }
@@ -571,8 +579,9 @@ namespace Znake
                 int maneuver = (next != Heading ? 1 : 0) + 2 * jumpUnits;
                 if (habitat != null && maneuver != 0)
                 {
-                    exposure.ManeuverCost += maneuver * Express(Gene.ManeuverCost, night);
+                    exposure.ManeuverCost += maneuver * ManeuverUnitCost(night, true);
                     ActivateGene(Gene.ManeuverCost);
+                    ActivateGene(Gene.MovementCostMultiplier);
                 }
 
                 if (!initialLight.HasValue)
@@ -826,7 +835,7 @@ namespace Znake
                 }
                 int jumpHeight = habitat == null ? 0 : habitat.JumpHeight(this, next);
                 if (jumpHeight > 0)
-                    baseScore -= 4 + 2 * jumpHeight * EffectiveGene(Gene.ManeuverCost, night);
+                    baseScore -= 4 + 2 * jumpHeight * ManeuverUnitCost(night);
                 else if (habitat != null || !Body.Contains(next))
                     hasFreeDirection = true;
                 double score = baseScore + (inside ? flicker * field.Flicker(next, Sensitivity) : 0);

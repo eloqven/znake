@@ -131,7 +131,7 @@ namespace Znake
                 Destination = point, Inside = inside,
                 Legal = !snake.Entering || world.Contains(head) || (inside && turn == 0),
                 JumpLayers = layers,
-                Cost = (Math.Abs(turn) + 2 * layers) * snake.EffectiveGene(Gene.ManeuverCost, night),
+                Cost = (Math.Abs(turn) + 2 * layers) * snake.ManeuverUnitCost(night),
                 Color = inside ? world.Field.At(point).SensitiveChannels(snake.Skin, snake.Sensitivity) : new Rgb(),
                 ColorStrength = inside ? world.SquareStrength(new[] { point }) : 0
             };

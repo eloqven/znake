@@ -281,6 +281,7 @@ namespace Znake
                 case Gene.MovementDrive: return "Minimum autonomous move attempts per game second. 25% gives one, and 100% gives four. An active drive can reverse into a free square at a dead end.";
                 case Gene.TailGrowthWindow: return "Maximum stress as a share of capacity while waiting to grow a tail square. 10% requires at least 90% calm.";
                 case Gene.TailGrowthCost: return "Stress paid for a calm-growth square. Starts at Tail Relief and uses the same formula.";
+                case Gene.MovementCostMultiplier: return "Scales turn and jump costs. 1 keeps the standard curve. Each square below five multiplies the cost by 0.4.";
                 default: return "";
             }
         }
@@ -355,7 +356,11 @@ namespace Znake
             feedback.Text = applied ? "Saved for snake " + id : "The gene edit could not be saved.";
         }
 
-        private static double SliderScale(Gene gene) { return gene == Gene.VisionRadius ? 100.0 : 10000.0; }
+        private static double SliderScale(Gene gene)
+        {
+            if (gene == Gene.VisionRadius) return 100;
+            return gene == Gene.MovementCostMultiplier ? 5000 : 10000;
+        }
         private static string FormatStep(double number) { return number.ToString("G", CultureInfo.InvariantCulture); }
 
         private void CommitSlider()
@@ -549,8 +554,8 @@ namespace Znake
                     output = "Sprint cycle"; return new[] { Gene.Sprint, Gene.SprintFrequency, Gene.SprintDuration, Gene.SprintCost };
                 case Gene.BirthColorFeed: case Gene.BirthColorGradient:
                     output = "Birth-color food"; return new[] { Gene.BirthColorFeed, Gene.BirthColorGradient };
-                case Gene.VisionRadius: case Gene.ManeuverCost:
-                    output = "Steering"; return new[] { Gene.VisionRadius, Gene.ManeuverCost, Gene.FlickerAttraction };
+                case Gene.VisionRadius: case Gene.ManeuverCost: case Gene.MovementCostMultiplier:
+                    output = "Steering"; return new[] { Gene.VisionRadius, Gene.ManeuverCost, Gene.MovementCostMultiplier, Gene.FlickerAttraction };
                 case Gene.Learning: case Gene.LearningOffset:
                     output = "Learned change"; return new[] { Gene.Learning, Gene.LearningOffset };
                 case Gene.NightBoost:

@@ -98,12 +98,16 @@ namespace Znake.Tests
         {
             Genome genome = Genome.Roll(new SaverRandom(82), new Dictionary<Gene, double> { { Gene.TailRelief, 0.33 } });
             TestRunner.Near(genome[Gene.TailGrowthCost], 0.33, 1e-9, "New snake defaults use its configured relief");
+            TestRunner.Near(genome[Gene.MovementCostMultiplier], 1, 0, "New snakes start at the standard movement cost");
             var snake = SnakeTests.Create(genome);
             snake.Genes[Gene.TailGrowthCost] = 0.47;
             snake.Genes[Gene.TailRelief] = 0.28;
+            snake.Genes[Gene.MovementCostMultiplier] = 1.5;
             JsonFiles.Write(path, null, snake, false);
-            TestRunner.Near(JsonFiles.Read<Snake>(path, false).Genes[Gene.TailGrowthCost], 0.47, 1e-9,
+            Snake restored = JsonFiles.Read<Snake>(path, false);
+            TestRunner.Near(restored.Genes[Gene.TailGrowthCost], 0.47, 1e-9,
                 "Saved growth cost is independent of tail relief");
+            TestRunner.Near(restored.Genes[Gene.MovementCostMultiplier], 1.5, 0, "Saved movement multipliers round-trip");
 
             int previousCount = (int)Gene.StressJerk + 1;
             Array.Resize(ref snake.Genes.Values, previousCount);
@@ -116,6 +120,7 @@ namespace Znake.Tests
             TestRunner.Near(migrated.Genes[Gene.MovementDrive], 0.25, 1e-9, "Older saves default to one move attempt per second");
             TestRunner.Near(migrated.Genes[Gene.TailGrowthWindow], 0.1, 1e-9, "Older saves default to 90% calm");
             TestRunner.Near(migrated.Genes[Gene.TailGrowthCost], 0.28, 1e-9, "Older saves copy their own tail relief");
+            TestRunner.Near(migrated.Genes[Gene.MovementCostMultiplier], 1, 0, "Older saves use the standard movement cost");
         }
 
         private static void CalmGrowthCheckpoint(string folder)

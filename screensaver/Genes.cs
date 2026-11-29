@@ -12,7 +12,8 @@ namespace Znake
         Sprint, SprintDuration, SprintCost, SprintFrequency, VisitorArrival,
         Learning, LearningOffset, SelfFeeding, ManeuverCost, StressSmoothing,
         BirthColorFeed, BirthColorGradient, VisionRadius, LengthComfort, FruitInheritance, SquareRecovery,
-        FruitSurge, MissedMoveStress, StressJerk, MovementDrive, TailGrowthWindow, TailGrowthCost, Count
+        FruitSurge, MissedMoveStress, StressJerk, MovementDrive, TailGrowthWindow, TailGrowthCost,
+        MovementCostMultiplier, Count
     }
 
     [DataContract]
@@ -49,6 +50,7 @@ namespace Znake
             if (firstMissing <= (int)Gene.MovementDrive) this[Gene.MovementDrive] = 0.25;
             if (firstMissing <= (int)Gene.TailGrowthWindow) this[Gene.TailGrowthWindow] = 0.10;
             if (firstMissing <= (int)Gene.TailGrowthCost) this[Gene.TailGrowthCost] = this[Gene.TailRelief];
+            if (firstMissing <= (int)Gene.MovementCostMultiplier) this[Gene.MovementCostMultiplier] = 1;
         }
 
         public double this[Gene gene]
@@ -126,12 +128,11 @@ namespace Znake
 
         public double Express(Gene gene, double adjustment, double night)
         {
-            const double arithmeticHeadroom = Double.MaxValue / 1099511627776.0;
             double factor = Math.Max(0, 1 + Numbers.Unit(night) * this[Gene.NightBoost]);
             if (factor == 0) return 0;
             double value = (this[gene] + adjustment) * factor;
-            return Math.Max(gene == Gene.SquareRecovery ? -arithmeticHeadroom : 0,
-                Math.Min(arithmeticHeadroom, value));
+            return Math.Max(gene == Gene.SquareRecovery ? -Numbers.ArithmeticHeadroom : 0,
+                Math.Min(Numbers.ArithmeticHeadroom, value));
         }
 
         public void BlendFrom(Genome donor, double share, bool mirrored = false)
@@ -179,6 +180,8 @@ namespace Znake
 
     internal static class Numbers
     {
+        internal const double ArithmeticHeadroom = Double.MaxValue / 1099511627776.0;
+
         public static double Finite(double value) { return Math.Max(-Double.MaxValue, Math.Min(Double.MaxValue, value)); }
         public static double Unit(double value) { return Math.Max(0, Math.Min(1, value)); }
         public static double Signed(double value) { return Math.Max(-1, Math.Min(1, value)); }

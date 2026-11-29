@@ -13,6 +13,7 @@ namespace Znake.Tests
             FeedingOnlyUsesLiveSkinWhenEnabledAndOverlapping();
             ManualSteeringUsesOneMoveBypassAndAdditiveCost();
             JumpCostUsesTheRiseBetweenStacks();
+            ShortSnakesPayLessToTurn();
             RadialVisionFindsFoodAndSteersTowardIt();
             SquaresRecoverAfterGeometricCooldowns();
             StationaryColorUsesOneDosePerPulse();
@@ -122,7 +123,7 @@ namespace Znake.Tests
             world.Step(grid, 0);
             TestRunner.Check(snake.Body[0].Equals(target) && !world.Manual.Boost,
                 "Space permits the occupied move and clears the one-move bypass");
-            TestRunner.Near(snake.Energy, before - 0.15, 1e-9, "Turning jump pays for the turn and the bypass");
+            TestRunner.Near(snake.Energy, before - 0.06, 1e-9, "Turning jump pays for the turn and bypass at the length-four rate");
         }
 
         private static void BirthColorRemainsTheStrongestMatch()
@@ -488,14 +489,53 @@ namespace Znake.Tests
             TestRunner.Check(resident.Body[0].Equals(twoLayers), "The head lands on the two-layer stack");
             TestRunner.Near(world.JumpHeight(resident, threeLayers), 1, 0,
                 "The next jump only pays for the rise from the current layer");
-            TestRunner.Near(resident.Energy, 0.55, 1e-9, "Turning over two layers charges four base units plus the turn");
+            TestRunner.Near(resident.Energy, 0.76, 1e-9, "Turning over two layers charges five units at the length-three rate");
 
             world.Manual.Heading = 0;
             world.Manual.Boost = true;
             resident.Motion = 0.99;
             world.Step(grid, 0);
             TestRunner.Check(resident.Body[0].Equals(threeLayers), "The next jump lands on the higher stack");
-            TestRunner.Near(resident.Energy, 0.40, 1e-9, "Rising one layer charges two base units plus the turn");
+            TestRunner.Near(resident.Energy, 0.736, 1e-9, "Rising one layer charges three units at the length-three rate");
+        }
+
+        private static void ShortSnakesPayLessToTurn()
+        {
+            CheckTurnCost(1, 1, 0.00128);
+            CheckTurnCost(2, 1, 0.0032);
+            CheckTurnCost(3, 1, 0.008);
+            CheckTurnCost(5, 1, 0.05);
+            CheckTurnCost(6, 1, 0.05);
+            CheckTurnCost(3, 0.5, 0.004);
+            CheckTurnCost(3, 2, 0.016);
+        }
+
+        private static void CheckTurnCost(int length, double multiplier, double expected)
+        {
+            var world = new World(10, 8, 52, null, 24);
+            Snake snake = world.Snakes[0];
+            snake.Body.Clear();
+            for (int index = 0; index < length; index++) snake.Body.Add(new Cell(6 - index, 2));
+            snake.RecentPath = new List<Cell>(snake.Body);
+            snake.Entering = false;
+            snake.Heading = 0;
+            snake.AgentToken = "turn";
+            snake.MutatedChannels = ColorChannels.None;
+            snake.Genes[Gene.ManeuverCost] = 0.05;
+            snake.Genes[Gene.MovementCostMultiplier] = multiplier;
+            snake.Genes[Gene.LengthComfort] = 0;
+            snake.Genes[Gene.VisitorArrival] = 0;
+            snake.Energy = 0.5;
+            world.Step(ColorGrid.Uniform(10, 8, snake.Skin), 0);
+
+            bool changed;
+            var sense = new AgentRequest { Token = snake.AgentToken, Command = "sense" };
+            AgentReply before = AgentControl.Apply(world, 0, false, "sense", sense, out changed);
+            TestRunner.Near(before.View.Options[2].Cost, expected, 1e-9, "Agent sees the scaled turn cost");
+            var turn = new AgentRequest { Token = snake.AgentToken, Command = "move", Direction = "right" };
+            AgentReply after = AgentControl.Apply(world, 0, false, "move", turn, out changed);
+            TestRunner.Near(before.View.Energy - after.View.Energy, expected, 1e-9, "Turning spends the scaled energy");
+            TestRunner.Near(after.View.Stress - before.View.Stress, expected, 1e-9, "Turning adds the scaled stress");
         }
 
         private static void MutatedVisionIgnoresInsensitiveChannels()

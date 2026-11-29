@@ -107,18 +107,16 @@ namespace Znake.ControlPanel
             {
                 foreach (Znake.Replay.Body body in snap.Bodies)
                 {
-                    if (body.Points == null || body.Points.Count == 0 || body.VisionRadius <= 0) continue;
-                    Znake.Replay.Mark head = body.Points[0];
-                    float radius = (float)(Math.Min(100.0, body.VisionRadius) * cell);
-                    float cx = originX + (head.X + 0.5f) * cell;
-                    float cy = originY + (head.Y + 0.5f) * cell;
-                    var bounds = new RectangleF(cx - radius, cy - radius, radius * 2, radius * 2);
                     int fillAlpha = Alpha(26, layers.VisionOpacity);
                     int ringAlpha = Alpha(92, layers.VisionOpacity);
-                    using (var fill = new SolidBrush(Color.FromArgb(fillAlpha, Clamp(body.Red), Clamp(body.Green), Clamp(body.Blue))))
-                        graphics.FillEllipse(fill, bounds);
-                    using (var pen = new Pen(Color.FromArgb(ringAlpha, Clamp(body.Red), Clamp(body.Green), Clamp(body.Blue)), 1.25f))
-                        graphics.DrawEllipse(pen, bounds);
+                    foreach (RectangleF bounds in scene.Start.VisionCircles(body, cell, new PointF(originX, originY)))
+                    {
+                        if (scene.Start.BrowserBerryRules == null)
+                            using (var fill = new SolidBrush(Color.FromArgb(fillAlpha, Clamp(body.Red), Clamp(body.Green), Clamp(body.Blue))))
+                                graphics.FillEllipse(fill, bounds);
+                        using (var pen = new Pen(Color.FromArgb(ringAlpha, Clamp(body.Red), Clamp(body.Green), Clamp(body.Blue)), 1.25f))
+                            graphics.DrawEllipse(pen, bounds);
+                    }
                 }
             }
 
@@ -160,21 +158,26 @@ namespace Znake.ControlPanel
                         for (int idx = 0; idx < body.Points.Count; idx++)
                         {
                             Znake.Replay.Mark pt = body.Points[idx];
+                            int segmentAlpha = Alpha(alpha, (float)body.Opacity(idx));
                             Color c = idx == 0
-                                ? Color.FromArgb(alpha, Math.Min(255, r + (int)((255 - r) * 0.25f)), Math.Min(255, g + (int)((255 - g) * 0.25f)), Math.Min(255, b + (int)((255 - b) * 0.25f)))
-                                : Color.FromArgb(alpha, r, g, b);
+                                ? Color.FromArgb(segmentAlpha, Math.Min(255, r + (int)((255 - r) * 0.25f)), Math.Min(255, g + (int)((255 - g) * 0.25f)), Math.Min(255, b + (int)((255 - b) * 0.25f)))
+                                : Color.FromArgb(segmentAlpha, r, g, b);
                             using (var brush = new SolidBrush(c))
                                 graphics.FillRectangle(brush, originX + pt.X * cell, originY + pt.Y * cell, Math.Max(1f, cell - 0.5f), Math.Max(1f, cell - 0.5f));
                         }
                         if (body.Resident)
                         {
                             Znake.Replay.Mark head = body.Points[0];
-                            using (var pen = new Pen(Color.FromArgb(alpha, 250, 236, 160), 1.5f))
+                            using (var pen = new Pen(Color.FromArgb(Alpha(alpha, (float)body.Opacity(0)), 250, 236, 160), 1.5f))
                                 graphics.DrawRectangle(pen, originX + head.X * cell, originY + head.Y * cell, Math.Max(1f, cell - 0.5f), Math.Max(1f, cell - 0.5f));
                         }
                     }
                 }
             }
+
+            if (snap.FallFlash != null)
+                foreach (Cell landing in snap.FallFlash.Landings)
+                    graphics.FillRectangle(Brushes.White, originX + landing.X * cell, originY + landing.Y * cell, cell, cell);
 
             graphics.Restore(saved);
         }

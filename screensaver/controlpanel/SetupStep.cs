@@ -32,6 +32,9 @@ namespace Znake.ControlPanel
         private readonly CheckBox chkBrowserBerryAi = new CheckBox { Text = "Browser berry AI", AutoSize = true };
         private readonly CheckBox chkWrapEdges = new CheckBox { Text = "Wrap edges", AutoSize = true, Checked = true };
         private readonly CheckBox chkPreferBerryColors = new CheckBox { Text = "Prefer berry colors", AutoSize = true };
+        private readonly CheckBox chkLifelongBond = new CheckBox { Text = "Lifelong family bond", AutoSize = true };
+        private readonly CheckBox chkFallingDamage = new CheckBox { Text = "Falling damage", AutoSize = true };
+        private readonly CheckBox chkFlashFallLanding = new CheckBox { Text = "Flash fall landing", AutoSize = true };
         private readonly TextBox txtOutputRoot   = new TextBox { ReadOnly = false };
         private readonly Button  btnBrowseOut    = new Button  { Text = "...", Width = 28 };
         private readonly TextBox txtCliPreview    = new TextBox { ReadOnly = true, Multiline = true, Height = 56, ScrollBars = ScrollBars.Vertical };
@@ -89,23 +92,30 @@ namespace Znake.ControlPanel
         }
 
         internal static string BuildRunnerArgs(SetupConfig cfg, string outputFolder, string stopFilePath,
-            bool resume, bool validateOnly)
+            bool resume, bool validateOnly, string sourceFolder = null, string replacementBackground = null)
         {
             var sb = new StringBuilder();
             if (validateOnly) sb.Append("--validate-only ");
-            sb.Append("--cast " + cfg.Cast);
-            sb.Append(" --seed " + cfg.Seed);
-            sb.Append(" --square " + cfg.Square);
+            if (sourceFolder == null)
+            {
+                sb.Append("--cast " + cfg.Cast);
+                sb.Append(" --seed " + cfg.Seed);
+                sb.Append(" --square " + cfg.Square);
+            }
+            else sb.Append("--continue-from \"" + sourceFolder + "\"");
             sb.Append(" --seconds " + cfg.DurationSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
             sb.Append(" --snapshot " + cfg.SnapshotSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
             if (cfg.Pace > 0)
                 sb.Append(" --pace " + cfg.Pace.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
-            sb.Append(" --spawn " + cfg.SpawnMode);
+            if (sourceFolder == null) sb.Append(" --spawn " + cfg.SpawnMode);
             if (!resume && cfg.BrowserBerryRules != null) sb.Append(cfg.BrowserBerryRules.Arguments);
-            if (!String.IsNullOrWhiteSpace(cfg.SavedSnakePath))
+            if (!resume && cfg.FallingDamage) sb.Append(" --falling-damage");
+            if (!resume && cfg.FlashFallLanding) sb.Append(" --flash-fall-landing");
+            if (sourceFolder == null && !String.IsNullOrWhiteSpace(cfg.SavedSnakePath))
                 sb.Append(" --saved-snake \"" + cfg.SavedSnakePath + "\"");
-            if (!String.IsNullOrWhiteSpace(cfg.BackgroundPath))
-                sb.Append(" --background \"" + cfg.BackgroundPath + "\"");
+            string background = sourceFolder == null ? cfg.BackgroundPath : replacementBackground;
+            if (!resume && !String.IsNullOrWhiteSpace(background))
+                sb.Append(" --background \"" + background + "\"");
             if (!String.IsNullOrWhiteSpace(outputFolder))
                 sb.Append(" --folder \"" + outputFolder + "\"");
             if (!String.IsNullOrWhiteSpace(stopFilePath))
@@ -170,6 +180,7 @@ namespace Znake.ControlPanel
             AddRow(layout, row++, "Pace (0=max):", nudPace);
             AddRow(layout, row++, "Spawn:", cmbSpawn);
             AddRow(layout, row++, "Steering:", BuildInlineRow(chkBrowserBerryAi, chkWrapEdges, chkPreferBerryColors));
+            AddRow(layout, row++, "Gameplay:", BuildInlineRow(chkLifelongBond, chkFallingDamage, chkFlashFallLanding));
             AddRow(layout, row++, "Output root:", BuildInlineRow(txtOutputRoot, btnBrowseOut));
 
             var previewLabel = new Label { Text = "CLI preview:", AutoSize = true };
@@ -254,6 +265,9 @@ namespace Znake.ControlPanel
             };
             chkWrapEdges.CheckedChanged += OnFormValueChanged;
             chkPreferBerryColors.CheckedChanged += OnFormValueChanged;
+            chkLifelongBond.CheckedChanged += OnFormValueChanged;
+            chkFallingDamage.CheckedChanged += OnFormValueChanged;
+            chkFlashFallLanding.CheckedChanged += OnFormValueChanged;
 
             txtBackground.TextChanged   += OnFormValueChanged;
             cmbZoom.SelectedIndexChanged += OnFormValueChanged;
@@ -395,6 +409,8 @@ namespace Znake.ControlPanel
             if (item == null || item.Setup == null) return;
             settings.Setup = item.Setup.Clone();
             settings.Setup.NormalizeDefaults();
+            if (!String.IsNullOrWhiteSpace(settings.Setup.BackgroundPath))
+                settings.Setup.BackgroundSelectedUtc = DateTime.UtcNow.ToString("o");
             LoadFromSettings();
             if (SettingsChanged != null) SettingsChanged(this, EventArgs.Empty);
         }
@@ -455,6 +471,9 @@ namespace Znake.ControlPanel
                 chkBrowserBerryAi.Checked = cfg.BrowserBerryRules != null;
                 chkWrapEdges.Checked = cfg.BrowserBerryRules == null || !cfg.BrowserBerryRules.Walls;
                 chkPreferBerryColors.Checked = cfg.BrowserBerryRules != null && cfg.BrowserBerryRules.PreferBerryColors;
+                chkLifelongBond.Checked = cfg.BrowserBerryRules != null && cfg.BrowserBerryRules.LifelongBond;
+                chkFallingDamage.Checked = cfg.FallingDamage;
+                chkFlashFallLanding.Checked = cfg.FlashFallLanding;
                 UpdateBerryOptions();
                 txtOutputRoot.Text  = cfg.OutputRoot ?? "";
                 RefreshPresetList(null);
@@ -469,7 +488,10 @@ namespace Znake.ControlPanel
         private void PersistToSettings()
         {
             SetupConfig cfg = settings.Setup;
-            cfg.BackgroundPath  = txtBackground.Text.Trim();
+            string background = txtBackground.Text.Trim();
+            if (!String.Equals(background, cfg.BackgroundPath, StringComparison.OrdinalIgnoreCase))
+                cfg.BackgroundSelectedUtc = DateTime.UtcNow.ToString("o");
+            cfg.BackgroundPath = background;
             cfg.Square          = cmbZoom.SelectedItem is int ? (int)cmbZoom.SelectedItem : 8;
             cfg.Cast            = (int)nudCast.Value;
             cfg.Seed            = (uint)nudSeed.Value;
@@ -481,8 +503,11 @@ namespace Znake.ControlPanel
             cfg.BrowserBerryRules = chkBrowserBerryAi.Checked ? new BrowserBerryOptions
             {
                 Walls = !chkWrapEdges.Checked,
-                PreferBerryColors = chkPreferBerryColors.Checked
+                PreferBerryColors = chkPreferBerryColors.Checked,
+                LifelongBond = chkLifelongBond.Checked
             } : null;
+            cfg.FallingDamage = chkFallingDamage.Checked;
+            cfg.FlashFallLanding = chkFlashFallLanding.Checked;
             cfg.OutputRoot      = txtOutputRoot.Text.Trim();
         }
 
@@ -490,6 +515,7 @@ namespace Znake.ControlPanel
         {
             chkWrapEdges.Enabled = chkBrowserBerryAi.Checked;
             chkPreferBerryColors.Enabled = chkBrowserBerryAi.Checked;
+            chkLifelongBond.Enabled = chkBrowserBerryAi.Checked;
         }
 
         private void RefreshCliPreview()

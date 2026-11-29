@@ -128,13 +128,16 @@ namespace Znake.Tests
             TestRunner.Check(!args.Contains("--browser-berry-ai"), "Browser berry AI is off by default");
             settings.Setup.BrowserBerryRules = new BrowserBerryOptions { Walls = true, PreferBerryColors = true };
             var withBrowser = settings.Setup.Clone();
+            withBrowser.BackgroundPath = "different.png";
+            withBrowser.FallingDamage = true;
             settings.Setup.BrowserBerryRules.Walls = false;
             string browser = Znake.ControlPanel.SetupStep.BuildRunnerArgs(withBrowser, null, null, false, false);
             TestRunner.Check(browser.Contains("--browser-berry-ai --no-wrap --prefer-berry-colors"),
                 "The saved setup supplies all checked options at launch");
             string resume = Znake.ControlPanel.SetupStep.BuildRunnerArgs(withBrowser, null, null, true, false);
-            TestRunner.Check(resume.Contains("--resume") && !resume.Contains("--browser-berry-ai"),
-                "Resuming lets the checkpoint determine the AI mode");
+            TestRunner.Check(resume.Contains("--resume") && !resume.Contains("--browser-berry-ai") &&
+                !resume.Contains("--falling-damage") && !resume.Contains("--background"),
+                "Resuming lets the checkpoint determine its rules and recorded background");
         }
 
         private static void SetupConfigNormalize()

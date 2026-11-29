@@ -19,6 +19,18 @@ namespace Znake.ControlPanel
 
         public Znake.Replay.Record StartRecord { get; private set; }
         public Znake.Replay.Record LatestSnapshot { get; private set; }
+        public FallFlash LatestFall { get; private set; }
+
+        internal Znake.Replay.Record ReadStart()
+        {
+            if (!File.Exists(path)) return null;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream))
+            {
+                string line = reader.ReadLine();
+                return line == null ? null : TryParse(line);
+            }
+        }
 
         public bool Poll()
         {
@@ -33,6 +45,7 @@ namespace Znake.ControlPanel
                     pending = "";
                     StartRecord = null;
                     LatestSnapshot = null;
+                    LatestFall = null;
                 }
                 if (stream.Length == offset) return false;
                 stream.Position = offset;
@@ -68,6 +81,11 @@ namespace Znake.ControlPanel
                 else if (parsed.Type == "snapshot" || parsed.Type == "complete")
                 {
                     LatestSnapshot = parsed;
+                    updated = true;
+                }
+                else if (parsed.Type == "fall")
+                {
+                    LatestFall = parsed.FallFlash;
                     updated = true;
                 }
             }

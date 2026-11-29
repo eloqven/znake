@@ -29,6 +29,12 @@ namespace Znake.Replay
         [DataMember(Name = "cast")] public int Cast;
         [DataMember(Name = "target")] public long Target;
         [DataMember(Name = "untilExtinction")] public bool UntilExtinction;
+        [DataMember(Name = "browserBerryAi")] public BrowserBerryOptions BrowserBerryRules;
+        [DataMember(Name = "initialTick")] public long InitialTick;
+        [DataMember(Name = "sourceFolder")] public string SourceFolder;
+        [DataMember(Name = "sourceTick")] public long? SourceTick;
+        [DataMember(Name = "fallFlash")] public FallFlash FallFlash;
+        [DataMember(Name = "flashFallLanding")] public bool FlashFallLanding;
         [DataMember(Name = "runSeconds")] public double RunSeconds;
         [DataMember(Name = "timeScale")] public double TimeScale;
         [DataMember(Name = "genes")] public Dictionary<string, double> Genes;
@@ -48,6 +54,25 @@ namespace Znake.Replay
         [DataMember(Name = "fruits")] public List<Mark> Fruits;
         [DataMember(Name = "eggs")] public List<Mark> Eggs;
         [DataMember(Name = "vines")] public List<Mark> Vines;
+
+        internal Record WithFallFlash(FallFlash flash)
+        {
+            var result = (Record)MemberwiseClone();
+            result.FallFlash = flash;
+            return result;
+        }
+
+        internal IEnumerable<RectangleF> VisionCircles(Body body, double square, PointF offset)
+        {
+            if (body.Points == null || body.Points.Count == 0) return Enumerable.Empty<RectangleF>();
+            double radius = BrowserBerryRules == null ? body.VisionRadius : body.BabyRadius.GetValueOrDefault();
+            Mark head = body.Points[0];
+            if (!(radius > 0) || (BrowserBerryRules != null &&
+                (head.X < 0 || head.Y < 0 || head.X >= Width || head.Y >= Height)))
+                return Enumerable.Empty<RectangleF>();
+            return ShowLog.VisionCircles(new Cell(head.X, head.Y), Math.Min(100, radius), Width, Height,
+                square, offset, BrowserBerryRules != null && !BrowserBerryRules.Walls);
+        }
     }
 
     [DataContract]
@@ -58,10 +83,17 @@ namespace Znake.Replay
         [DataMember(Name = "entering")] public bool Entering;
         [DataMember(Name = "heading")] public int Heading;
         [DataMember(Name = "visionRadius")] public double VisionRadius;
+        [DataMember(Name = "babyRadius")] public double? BabyRadius;
+        [DataMember(Name = "opacities")] public List<double> Opacities;
         [DataMember(Name = "red")] public int Red;
         [DataMember(Name = "green")] public int Green;
         [DataMember(Name = "blue")] public int Blue;
         [DataMember(Name = "points")] public List<Mark> Points;
+
+        internal double Opacity(int index)
+        {
+            return Opacities == null || index >= Opacities.Count ? 1 : Numbers.Unit(Opacities[index]);
+        }
     }
 
     [DataContract]
@@ -170,6 +202,9 @@ namespace Znake.Replay
             long frameLimit = 0;
             long[] sceneFrames = null;
             gameTime |= start.UntilExtinction;
+            List<FallFlash> flashes = records.Where(record => record.Type == "fall" && record.FallFlash != null)
+                .Select(record => record.FallFlash).ToList();
+            double effectiveHold = ComputeHold(hold, speed);
             if (gameTime)
             {
                 double startSeconds = scenes[0].VisibleSeconds;
@@ -185,7 +220,18 @@ namespace Znake.Replay
                 scenes = timeline.Select(scene => scene.Scene).ToList();
                 sceneFrames = timeline.Select(scene => scene.Frame).ToArray();
             }
-            double effectiveHold = ComputeHold(hold, speed);
+            bool frameTimed = gameTime;
+            if (flashes.Count > 0)
+            {
+                if (!gameTime)
+                {
+                    frameLimit = Math.Max(1, (long)Math.Round(effectiveHold * fps * scenes.Count));
+                    sceneFrames = Enumerable.Range(0, scenes.Count).Select(index =>
+                        Math.Min(frameLimit - 1, (long)Math.Round(effectiveHold * fps * index))).ToArray();
+                }
+                AddFallFrames(ref scenes, ref sceneFrames, frameLimit, flashes, fps, speed, gameTime, start.InitialTick);
+                frameTimed = true;
+            }
             using (Bitmap background = LoadBackground(backgroundPath, start))
             {
                 string frameRoot = frames == null ? folder : Path.GetFullPath(frames);
@@ -196,35 +242,39 @@ namespace Znake.Replay
                     " target " + start.Target + " scenes " + scenes.Count +
                     " fps " + fps.ToString("0.###", CultureInfo.InvariantCulture) +
                     " speed " + speed.ToString("0.###", CultureInfo.InvariantCulture) + "x");
+                long outlines = 0;
+                var renderClock = Stopwatch.StartNew();
                 for (int index = 0; index < scenes.Count; index++)
                 {
                     string path = FramePath(frames, index);
                     using (Bitmap frame = new Bitmap(background.Width, background.Height, PixelFormat.Format32bppArgb))
                     using (Graphics graphics = Graphics.FromImage(frame))
                     {
-                        PaintFrame(graphics, background, start, scenes[index], visionOverlay);
+                        outlines += PaintFrame(graphics, background, start, scenes[index], visionOverlay);
                         frame.Save(path, ImageFormat.Png);
                     }
                     if (index % 100 == 0 || index == scenes.Count - 1)
                         Console.WriteLine("frame " + (index + 1) + "/" + scenes.Count + " t=" +
                             scenes[index].VisibleSeconds.ToString("F1", CultureInfo.InvariantCulture) + "s");
                 }
+                Console.WriteLine("Drawn vision outlines: " + outlines + "; frame render seconds: " +
+                    renderClock.Elapsed.TotalSeconds.ToString("F3", CultureInfo.InvariantCulture));
 
                 string list = Path.Combine(frames, "frames.txt");
                 using (var writer = new StreamWriter(list, false, new UTF8Encoding(false)))
                 {
                     for (int index = 0; index < scenes.Count; index++)
                     {
-                        WriteConcatFrame(writer, FramePath(frames, index), gameTime);
+                        WriteConcatFrame(writer, FramePath(frames, index), frameTimed);
                         double duration = effectiveHold;
-                        if (gameTime)
+                        if (frameTimed)
                         {
                             long nextFrame = index + 1 < scenes.Count ? sceneFrames[index + 1] : frameLimit;
                             duration = (nextFrame - sceneFrames[index]) / fps;
                         }
                         writer.WriteLine("duration " + duration.ToString("0.######", CultureInfo.InvariantCulture));
                     }
-                    WriteConcatFrame(writer, FramePath(frames, scenes.Count - 1), gameTime);
+                    WriteConcatFrame(writer, FramePath(frames, scenes.Count - 1), frameTimed);
                 }
 
                 string ffmpeg = FindFfmpeg();
@@ -236,12 +286,14 @@ namespace Znake.Replay
 
                 string selectedCodec = SelectCodec(ffmpeg, encoder);
                 Console.WriteLine("encoding with " + selectedCodec);
+                var encodeClock = Stopwatch.StartNew();
                 int encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, selectedCodec, output);
                 if (encodeExit != 0 && selectedCodec != "libx264")
                 {
                     Console.WriteLine("GPU encoder " + selectedCodec + " failed (exit " + encodeExit + "); falling back to libx264.");
                     encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, "libx264", output);
                 }
+                Console.WriteLine("Encode seconds: " + encodeClock.Elapsed.TotalSeconds.ToString("F3", CultureInfo.InvariantCulture));
                 if (encodeExit != 0) return encodeExit;
 
                 Console.WriteLine("wrote " + output);
@@ -324,12 +376,13 @@ namespace Znake.Replay
                         var pixels = new byte[checked(frame.Width * frame.Height * 4)];
                         Record painted = null;
                         long framesWritten = 0;
+                        long outlines = 0;
                         StreamTimeline(scenes, fps, speed, (scene, copies) =>
                         {
                             if (painted != scene)
                             {
                                 using (Graphics graphics = Graphics.FromImage(frame))
-                                    PaintFrame(graphics, background, start, scene, visionOverlay);
+                                    outlines += PaintFrame(graphics, background, start, scene, visionOverlay);
                                 CopyPixels(frame, pixels);
                                 painted = scene;
                             }
@@ -337,7 +390,8 @@ namespace Znake.Replay
                             framesWritten += copies;
                             if (framesWritten % 250 < copies || scene.Complete)
                                 Console.WriteLine("streamed " + framesWritten + " frames through tick " + scene.Tick);
-                        });
+                        }, start.InitialTick);
+                        Console.WriteLine("Drawn vision outlines: " + outlines);
                     }
                 }
                 catch (IOException error) { pipeError = error; }
@@ -347,39 +401,90 @@ namespace Znake.Replay
             }
         }
 
-        private static void StreamTimeline(IEnumerable<Record> scenes, double fps, double speed, Action<Record, long> writeFrames)
+        private static void StreamTimeline(IEnumerable<Record> scenes, double fps, double speed,
+            Action<Record, long> writeFrames, long initialTick)
         {
             Record lastScene = null;
             Record pendingFrame = null;
             long frameCount = 0;
             foreach (Record scene in scenes)
             {
-                if (scene.Tick != (lastScene == null ? 0 : lastScene.Tick + 1) ||
-                    Math.Abs(scene.VisibleSeconds - scene.Tick * World.StepSeconds) > 1e-6)
+                if (scene.Tick != (lastScene == null ? initialTick : lastScene.Tick + 1) ||
+                    Math.Abs(scene.VisibleSeconds - (scene.Tick - initialTick) * World.StepSeconds) > 1e-6)
                     throw new InvalidDataException("Missing or out-of-order extinction replay step at tick " + scene.Tick + ".");
-                lastScene = scene;
                 long framesAtStep = (long)Math.Round(ComputeHold(scene.VisibleSeconds, speed) * fps);
-                if (framesAtStep > frameCount)
+                if (lastScene != null && framesAtStep > frameCount)
                 {
                     // Reserve the last frame so extinction can replace it even at low playback frame rates.
                     if (pendingFrame != null) writeFrames(pendingFrame, 1);
                     long copies = framesAtStep - frameCount - 1;
-                    if (copies > 0) writeFrames(scene, copies);
-                    pendingFrame = scene;
+                    if (copies > 0) writeFrames(lastScene, copies);
+                    pendingFrame = lastScene;
                     frameCount = framesAtStep;
                 }
+                lastScene = scene;
                 if (scene.Complete) break;
             }
             if (lastScene == null) throw new InvalidDataException("The log has no scene snapshots.");
             writeFrames(lastScene, 1);
         }
 
-        private static void PaintFrame(Graphics graphics, Bitmap background, Record start, Record scene, bool visionOverlay)
+        internal static void AddFallFrames(ref List<Record> scenes, ref long[] sceneFrames, long frameLimit,
+            List<FallFlash> flashes, double fps, double speed, bool gameTime, long initialTick)
+        {
+            var layers = new SortedDictionary<long, Record>();
+            for (int index = 0; index < scenes.Count; index++) layers[sceneFrames[index]] = scenes[index];
+            var marks = new Dictionary<long, FallFlash>();
+            int snapshotIndex = 0;
+            foreach (FallFlash flash in flashes.OrderBy(item => item.Tick))
+            {
+                long begin, end;
+                if (gameTime)
+                {
+                    begin = (long)Math.Round((flash.Tick - initialTick) * World.StepSeconds * fps / speed);
+                    end = (long)Math.Round((flash.Tick - initialTick + 1) * World.StepSeconds * fps / speed);
+                }
+                else
+                {
+                    while (snapshotIndex + 1 < scenes.Count && scenes[snapshotIndex + 1].Tick <= flash.Tick) snapshotIndex++;
+                    long step = scenes[snapshotIndex].Tick;
+                    long firstFrame = sceneFrames[snapshotIndex];
+                    long nextFrame = snapshotIndex + 1 < scenes.Count ? sceneFrames[snapshotIndex + 1] : frameLimit;
+                    long nextTick = snapshotIndex + 1 < scenes.Count ? scenes[snapshotIndex + 1].Tick : step + 1;
+                    double framesPerTick = (nextFrame - firstFrame) / (double)Math.Max(1, nextTick - step);
+                    begin = firstFrame + (long)Math.Round((flash.Tick - step) * framesPerTick);
+                    end = firstFrame + (long)Math.Round((flash.Tick - step + 1) * framesPerTick);
+                }
+                if (begin >= frameLimit && flash.Tick == scenes[scenes.Count - 1].Tick)
+                {
+                    begin = frameLimit - 1;
+                    end = frameLimit;
+                }
+                if (begin < 0 || begin >= frameLimit || end <= begin) continue;
+                marks[begin] = flash;
+                if (!marks.ContainsKey(end)) marks[end] = null;
+                if (!layers.ContainsKey(begin)) layers[begin] = null;
+                if (end < frameLimit && !layers.ContainsKey(end)) layers[end] = null;
+            }
+            var active = scenes[0];
+            FallFlash current = null;
+            scenes = new List<Record>(layers.Count);
+            sceneFrames = layers.Keys.ToArray();
+            foreach (var layer in layers)
+            {
+                if (layer.Value != null) active = layer.Value;
+                FallFlash changed;
+                if (marks.TryGetValue(layer.Key, out changed)) current = changed;
+                scenes.Add(active.WithFallFlash(current));
+            }
+        }
+
+        private static int PaintFrame(Graphics graphics, Bitmap background, Record start, Record scene, bool visionOverlay)
         {
             graphics.CompositingMode = CompositingMode.SourceCopy;
             graphics.DrawImageUnscaled(background, 0, 0);
             graphics.CompositingMode = CompositingMode.SourceOver;
-            DrawScene(graphics, start, scene, visionOverlay);
+            return DrawScene(graphics, start, scene, visionOverlay);
         }
 
         private static void CopyPixels(Bitmap frame, byte[] pixels)
@@ -569,15 +674,14 @@ namespace Znake.Replay
             return background;
         }
 
-        internal static void DrawScene(Graphics graphics, Record start, Record scene, bool visionOverlay = false)
+        internal static int DrawScene(Graphics graphics, Record start, Record scene, bool visionOverlay = false)
         {
             int square = start.Square > 0 ? start.Square : 24;
             int offsetX = start.GridOffsetX;
             int offsetY = start.GridOffsetY;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
 
-            if (visionOverlay)
-                DrawVisionOverlay(graphics, start, scene, offsetX, offsetY, square);
+            int outlines = visionOverlay ? DrawVisionOverlay(graphics, start, scene, offsetX, offsetY, square) : 0;
 
             if (scene.Vines != null)
                 foreach (Mark mark in scene.Vines)
@@ -612,13 +716,14 @@ namespace Znake.Replay
                         Mark point = body.Points[index];
                         var bounds = new RectangleF(offsetX + point.X * square + 0.5f,
                             offsetY + point.Y * square + 0.5f, square - 1, square - 1);
-                        using (var brush = new SolidBrush(index == 0 ? head : skin))
+                        using (var brush = new SolidBrush(Color.FromArgb((int)Math.Round(255 * body.Opacity(index)),
+                            index == 0 ? head : skin)))
                             graphics.FillRectangle(brush, bounds);
                     }
                     if (body.Resident)
                     {
                         Mark headPoint = body.Points[0];
-                        using (var pen = new Pen(Color.FromArgb(235, 250, 236, 160), 2))
+                        using (var pen = new Pen(Color.FromArgb((int)Math.Round(235 * body.Opacity(0)), 250, 236, 160), 2))
                             graphics.DrawRectangle(pen, offsetX + headPoint.X * square, offsetY + headPoint.Y * square,
                                 square - 1, square - 1);
                     }
@@ -626,35 +731,40 @@ namespace Znake.Replay
                 }
 
             DrawHud(graphics, start, scene, square);
+            if (scene.FallFlash != null)
+                foreach (Cell landing in scene.FallFlash.Landings)
+                    graphics.FillRectangle(Brushes.White, offsetX + landing.X * square, offsetY + landing.Y * square, square, square);
+            return outlines;
         }
 
-        private static void DrawVisionOverlay(Graphics graphics, Record start, Record scene, int offsetX, int offsetY, int square)
+        private static int DrawVisionOverlay(Graphics graphics, Record start, Record scene, int offsetX, int offsetY, int square)
         {
-            if (scene.Bodies == null || scene.Bodies.Count == 0) return;
+            if (scene.Bodies == null || scene.Bodies.Count == 0) return 0;
             GraphicsState saved = graphics.Save();
+            int outlines = 0;
             try
             {
                 if (start.Width > 0 && start.Height > 0)
                     graphics.SetClip(new Rectangle(offsetX, offsetY, start.Width * square, start.Height * square));
                 foreach (Body body in scene.Bodies)
                 {
-                    if (body.Points == null || body.Points.Count == 0 || body.VisionRadius <= 0) continue;
-                    Mark head = body.Points[0];
-                    float radius = (float)(Math.Min(100.0, body.VisionRadius) * square);
-                    float cx = offsetX + (head.X + 0.5f) * square;
-                    float cy = offsetY + (head.Y + 0.5f) * square;
-                    var bounds = new RectangleF(cx - radius, cy - radius, radius * 2, radius * 2);
                     int r = Clamp(body.Red), g = Clamp(body.Green), b = Clamp(body.Blue);
-                    using (var fill = new SolidBrush(Color.FromArgb(24, r, g, b)))
-                        graphics.FillEllipse(fill, bounds);
-                    using (var ring = new Pen(Color.FromArgb(78, r, g, b), 1.25f))
-                        graphics.DrawEllipse(ring, bounds);
+                    foreach (RectangleF bounds in start.VisionCircles(body, square, new PointF(offsetX, offsetY)))
+                    {
+                        if (start.BrowserBerryRules == null)
+                            using (var fill = new SolidBrush(Color.FromArgb(24, r, g, b)))
+                                graphics.FillEllipse(fill, bounds);
+                        using (var ring = new Pen(Color.FromArgb(78, r, g, b), 1.25f))
+                            graphics.DrawEllipse(ring, bounds);
+                        outlines++;
+                    }
                 }
             }
             finally
             {
                 graphics.Restore(saved);
             }
+            return outlines;
         }
 
         private static void DrawEyes(Graphics graphics, Body body, int offsetX, int offsetY, int square)

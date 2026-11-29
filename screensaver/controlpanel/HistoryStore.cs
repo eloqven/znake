@@ -28,6 +28,9 @@ namespace Znake.ControlPanel
         [DataMember(Name = "startedUtc")] public string StartedUtc;
         [DataMember(Name = "status")] public string Status;
         [DataMember(Name = "outcomeProgressUtc", EmitDefaultValue = false)] public string OutcomeProgressUtc;
+        [DataMember(Name = "completedUtc", EmitDefaultValue = false)] public string CompletedUtc;
+        [DataMember(Name = "sourceFolder", EmitDefaultValue = false)] public string SourceFolder;
+        [DataMember(Name = "sourceTick", EmitDefaultValue = false)] public long? SourceTick;
         [DataMember(Name = "gameSeconds")] public double GameSeconds;
         [DataMember(Name = "totalGameSeconds")] public double TotalGameSeconds;
         [DataMember(Name = "moves")] public long Moves;
@@ -87,6 +90,17 @@ namespace Znake.ControlPanel
             WriteAll(entries);
         }
 
+        internal HistoryEntry LatestCompletedRun()
+        {
+            return List().Where(entry => ContinuationSource.IsFinalStatus(entry.Status))
+                .OrderByDescending(entry =>
+                {
+                    DateTimeOffset completed;
+                    return DateTimeOffset.TryParse(entry.CompletedUtc ?? entry.OutcomeProgressUtc, out completed)
+                        ? completed : DateTimeOffset.MinValue;
+                }).FirstOrDefault();
+        }
+
         public void RecordOutcome(string folder, uint seed, string startedUtc, string status, ProgressRecord progress)
         {
             RecordRun(new HistoryEntry
@@ -95,6 +109,10 @@ namespace Znake.ControlPanel
                 Seed = seed,
                 StartedUtc = startedUtc,
                 Status = status,
+                CompletedUtc = ContinuationSource.IsFinalStatus(status)
+                    ? progress != null && ContinuationSource.IsFinalStatus(progress.Status)
+                        ? progress.UpdatedUtc : DateTime.UtcNow.ToString("o")
+                    : null,
                 OutcomeProgressUtc = progress == null ? null : progress.UpdatedUtc ?? ""
             });
         }
@@ -147,6 +165,9 @@ namespace Znake.ControlPanel
                 entry.Population = progress.Population;
                 entry.Cast = progress.Cast;
                 entry.SavedSnakeAlive = progress.SavedSnakeAlive;
+                entry.SourceFolder = progress.SourceFolder;
+                entry.SourceTick = progress.SourceTick;
+                if (ContinuationSource.IsFinalStatus(progress.Status)) entry.CompletedUtc = progress.UpdatedUtc;
             }
             RenderSidecar render = JsonFiles.Read<RenderSidecar>(Path.Combine(entry.Folder, "render.json"), false);
             if (render != null)

@@ -82,6 +82,7 @@ namespace Znake.ControlPanel
 
             BuildForm();
             WireEvents();
+            runStep.RestoreLastSummary();
             ApplyTheme();
             ShowStep(0);
             viewport.ApplyZoom(settings.UiZoomPercent);
@@ -350,6 +351,7 @@ namespace Znake.ControlPanel
 
         private void ShowStep(int step)
         {
+            if (step == 1) runStep.RefreshContinuation();
             currentStep = step;
             pnlSetup.Visible  = step == 0;
             pnlRun.Visible    = step == 1;

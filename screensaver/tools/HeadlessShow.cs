@@ -21,6 +21,10 @@ namespace Znake.Headless
         [DataMember(Name = "status")] public string Status;
         [DataMember(Name = "untilExtinction", EmitDefaultValue = false)] public bool UntilExtinction;
         [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
+        [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
+        [DataMember(Name = "flashFallLanding", EmitDefaultValue = false)] public bool FlashFallLanding;
+        [DataMember(Name = "sourceFolder", EmitDefaultValue = false)] public string SourceFolder;
+        [DataMember(Name = "sourceTick", EmitDefaultValue = false)] public long? SourceTick;
         [DataMember(Name = "stopFile", EmitDefaultValue = false)] public string StopFile;
         [DataMember(Name = "startedUtc")] public string StartedUtc;
         [DataMember(Name = "updatedUtc")] public string UpdatedUtc;
@@ -69,6 +73,83 @@ namespace Znake.Headless
         [DataMember(Name = "world")] public World World { get; set; }
     }
 
+    internal sealed class ContinuationSource
+    {
+        internal string Folder;
+        internal string Background;
+        internal World World;
+        internal ProgressRecord Progress;
+        internal DateTimeOffset GameClock;
+        internal bool ReplacesBackground;
+
+        internal static bool IsFinalStatus(string status)
+        {
+            return status == "stopped" || status == "complete" || status == "time-limit" || status == "extinct";
+        }
+
+        internal string ValidateOutputFolder(string proposed)
+        {
+            string target = Path.GetFullPath(proposed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (target.Equals(Folder, StringComparison.OrdinalIgnoreCase) ||
+                target.StartsWith(Folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                Directory.Exists(target) || File.Exists(target))
+                throw new InvalidDataException("The continuation needs a new output folder outside the source run.");
+            return target;
+        }
+
+        internal static ContinuationSource Load(string folder, string replacement, DateTimeOffset? selectedAt = null)
+        {
+            folder = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            using (StateStore store = StateStore.OpenCommitted(folder))
+            {
+                var progress = JsonFiles.Read<ProgressRecord>(Path.Combine(folder, "progress.json"), false);
+                if (progress == null)
+                    throw new InvalidDataException("The source run's final progress record is missing or corrupt.");
+                if (!IsFinalStatus(progress.Status))
+                    throw new InvalidDataException(progress.Status == "running" || progress.Status == "starting"
+                        ? "The source run is still active." : "The source run did not stop or finish cleanly.");
+                World world = store.Load(DateTime.UtcNow, false, false);
+                if (!world.ShowActive || world.WidgetSquare < 4 || world.Ticks != progress.Tick ||
+                    !Numbers.Nonnegative(progress.GameSeconds) ||
+                    Math.Abs(world.ShowSeconds - progress.GameSeconds) > 1e-6 ||
+                    world.ShowComplete == (progress.Status == "stopped"))
+                    throw new InvalidDataException("The source checkpoint does not match its final progress record.");
+                string log = Path.Combine(folder, "show.log.jsonl");
+                if (world.ShowLogOffset > 0 && (!File.Exists(log) || new FileInfo(log).Length < world.ShowLogOffset))
+                    throw new InvalidDataException("The source replay is shorter than its committed checkpoint.");
+                if (world.IsExtinct)
+                    throw new InvalidDataException("The source run has no living snakes or viable eggs.");
+                DateTimeOffset clock;
+                if (!DateTimeOffset.TryParse(progress.GameClockStart, CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out clock))
+                    throw new InvalidDataException("The source run has no valid game clock.");
+
+                DateTimeOffset began;
+                if (selectedAt.HasValue && (!DateTimeOffset.TryParse(progress.StartedUtc, out began) ||
+                    selectedAt.Value <= began)) replacement = null;
+                string background = replacement ?? Path.Combine(folder, "show.first-frame.png");
+                if (!File.Exists(background))
+                    throw new InvalidDataException(replacement == null
+                        ? "The source background is missing. Select a replacement in Setup."
+                        : "The replacement background does not exist.");
+                try
+                {
+                    using (var image = new Bitmap(background))
+                        if ((image.Width + world.WidgetSquare - 1) / world.WidgetSquare != world.Width ||
+                            (image.Height + world.WidgetSquare - 1) / world.WidgetSquare != world.Height)
+                            throw new InvalidDataException("The background must fit the saved " + world.Width + "×" +
+                                world.Height + " grid at " + world.WidgetSquare + " pixels per cell.");
+                }
+                catch (ArgumentException error) { throw new InvalidDataException("The background image is unreadable.", error); }
+                return new ContinuationSource
+                {
+                    Folder = folder, World = world, Progress = progress, Background = Path.GetFullPath(background),
+                    GameClock = clock.AddSeconds(world.ShowSeconds), ReplacesBackground = replacement != null
+                };
+            }
+        }
+    }
+
     internal static class Program
     {
         private static volatile bool stopping;
@@ -83,14 +164,15 @@ namespace Znake.Headless
         {
             stopping = false;
             string background = null, folder = null, replayExe = null, savedSnakePath = null;
-            string stopFile = null, spawn = "edge";
+            string stopFile = null, spawn = "edge", sourceFolder = null;
             double seconds = 7200, snapshot = 10, progress = 2, statusEvery = 300, hold = 0.2;
             double pace = 0, fps = 12.5;
             int cast = 89, square = 24;
             uint seed = 20261127;
             bool replay = true, resume = false, validateOnly = false, untilExtinction = false;
             bool secondsSet = false, castSet = false, squareSet = false, spawnSet = false;
-            bool browserBerryAi = false, noWrap = false, preferBerryColors = false;
+            bool browserBerryAi = false, noWrap = false, preferBerryColors = false, lifelongBond = false;
+            bool fallingDamage = false, flashFallLanding = false;
 
             try
             {
@@ -115,10 +197,14 @@ namespace Znake.Headless
                         case "--stop-file": stopFile = Next(args, ref index); break;
                         case "--spawn": spawn = Next(args, ref index).ToLowerInvariant(); spawnSet = true; break;
                         case "--resume": resume = true; break;
+                        case "--continue-from": sourceFolder = Next(args, ref index); break;
                         case "--until-extinction": untilExtinction = true; break;
                         case "--browser-berry-ai": browserBerryAi = true; break;
                         case "--no-wrap": noWrap = true; break;
                         case "--prefer-berry-colors": preferBerryColors = true; break;
+                        case "--lifelong-bond": lifelongBond = true; break;
+                        case "--falling-damage": fallingDamage = true; break;
+                        case "--flash-fall-landing": flashFallLanding = true; break;
                         case "--validate-only": validateOnly = true; break;
                         case "--no-replay": replay = false; break;
                         default:
@@ -144,15 +230,40 @@ namespace Znake.Headless
                 Console.Error.WriteLine("Numeric arguments must be positive (and --pace >= 0).");
                 return 2;
             }
-            if (!browserBerryAi && (noWrap || preferBerryColors))
+            if (!browserBerryAi && (noWrap || preferBerryColors || lifelongBond))
             {
-                Console.Error.WriteLine("--no-wrap and --prefer-berry-colors require --browser-berry-ai.");
+                Console.Error.WriteLine("Wrap, berry color preference and lifelong bond require --browser-berry-ai.");
+                return 2;
+            }
+            if (resume && sourceFolder != null)
+            {
+                Console.Error.WriteLine("--resume and --continue-from are mutually exclusive.");
                 return 2;
             }
 
             folder = folder ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                untilExtinction ? "show-extinction" : "show-89");
+                sourceFolder != null ? "continued-" + Guid.NewGuid().ToString("N") :
+                    untilExtinction ? "show-extinction" : "show-89");
             replayExe = replayExe ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ShowReplay.exe");
+
+            ContinuationSource continuation = null;
+            if (sourceFolder != null)
+            {
+                try
+                {
+                    continuation = ContinuationSource.Load(sourceFolder, background);
+                    folder = continuation.ValidateOutputFolder(folder);
+                    background = continuation.Background;
+                    square = continuation.World.WidgetSquare;
+                    cast = continuation.World.ShowCastSize;
+                    spawn = continuation.Progress.Spawn;
+                }
+                catch (Exception error)
+                {
+                    Console.Error.WriteLine("Cannot continue: " + error.Message);
+                    return 1;
+                }
+            }
 
             ProgressRecord priorProgress = null;
             Dictionary<string, string> runInfo = null;
@@ -172,7 +283,7 @@ namespace Znake.Headless
                 {
                     string savedBackground = Path.Combine(folder, "show.first-frame.png");
                     string infoBg;
-                    if (untilExtinction && File.Exists(savedBackground))
+                    if (File.Exists(savedBackground))
                         background = savedBackground;
                     else if (runInfo != null && runInfo.TryGetValue("background", out infoBg) && File.Exists(infoBg))
                         background = infoBg;
@@ -187,12 +298,15 @@ namespace Znake.Headless
 
             if (untilExtinction)
             {
-                if (!castSet) cast = 987;
-                if (!squareSet && (priorProgress == null || priorProgress.Square < 4)) square = 8;
-                if (!spawnSet && (priorProgress == null || String.IsNullOrEmpty(priorProgress.Spawn))) spawn = "random";
+                if (continuation == null)
+                {
+                    if (!castSet) cast = 987;
+                    if (!squareSet && (priorProgress == null || priorProgress.Square < 4)) square = 8;
+                    if (!spawnSet && (priorProgress == null || String.IsNullOrEmpty(priorProgress.Spawn))) spawn = "random";
+                }
                 snapshot = World.StepSeconds;
             }
-            else if (!resume && savedSnakePath == null)
+            else if (!resume && continuation == null && savedSnakePath == null)
                 savedSnakePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Znake", "Widget", "world.json");
 
@@ -221,7 +335,7 @@ namespace Znake.Headless
             int gridWidth = (imageWidth + square - 1) / square;
             int gridHeight = (imageHeight + square - 1) / square;
             int freeCells = checked(gridWidth * gridHeight);
-            if (!resume)
+            if (!resume && continuation == null)
             {
                 if (spawn == "random" && cast > freeCells)
                 {
@@ -249,7 +363,7 @@ namespace Znake.Headless
                                 Console.Error.WriteLine("Checkpoint is locked by another process.");
                                 return 1;
                             }
-                            checkStore.Load(DateTime.UtcNow, false);
+                            checkStore.Load(DateTime.UtcNow, false, false);
                         }
                     }
                     catch (Exception error)
@@ -280,6 +394,7 @@ namespace Znake.Headless
             DateTimeOffset parsedClock;
             if (DateTimeOffset.TryParse(savedClock, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsedClock))
                 gameClockStart = parsedClock;
+            if (continuation != null) gameClockStart = continuation.GameClock;
 
             ConsoleCancelEventHandler cancelHandler = delegate(object sender, ConsoleCancelEventArgs cancel)
             {
@@ -308,6 +423,9 @@ namespace Znake.Headless
 
                     if (!resume)
                     {
+                        if (continuation != null && (File.Exists(Path.Combine(folder, "world.json")) ||
+                            File.Exists(logPath) || File.Exists(Path.Combine(folder, "progress.json"))))
+                            throw new InvalidDataException("The continuation output folder already contains a run.");
                         ShowLog.Clear(folder);
                         if (File.Exists(seriesPath)) File.Delete(seriesPath);
                     }
@@ -318,7 +436,7 @@ namespace Znake.Headless
                         var settings = new SaverSettings { TimeScale = 1 };
                         if (resume)
                         {
-                            world = store.Load(DateTime.UtcNow, false);
+                            world = store.Load(DateTime.UtcNow, false, false);
                             if (world == null)
                             {
                                 Console.Error.WriteLine("No checkpoint found to resume in " + folder);
@@ -340,34 +458,54 @@ namespace Znake.Headless
                                 square = world.WidgetSquare;
                                 grid = Sample(source, square);
                             }
-                            if (untilExtinction && (grid.Width != world.Width || grid.Height != world.Height))
-                                throw new InvalidDataException("The background does not match the extinction checkpoint's grid.");
+                            if (grid.Width != world.Width || grid.Height != world.Height)
+                                throw new InvalidDataException("The background does not match the checkpoint's grid.");
                             seed = world.ShowSeed;
                             cast = world.ShowCastSize;
                             steps = (long)Math.Round(world.ShowSeconds / World.StepSeconds);
                             gameSeconds = world.ShowSeconds;
-                            if (world.ShowComplete && world.Snakes.Count > 0 &&
-                                !untilExtinction && world.ShowMoves < world.ShowGoal && steps < totalSteps)
+                            if (world.ShowComplete && !world.IsExtinct &&
+                                (untilExtinction || (world.ShowMoves < world.ShowGoal && steps < totalSteps)))
                             {
                                 world.ShowComplete = false;
                             }
                             savedSnakeId = priorProgress != null && priorProgress.SavedSnakeId.HasValue
                                 ? priorProgress.SavedSnakeId
                                 : FindResidentId(world);
-                            initial = new HashSet<long>(world.Snakes.Where(snake => snake.Id <= cast).Select(snake => snake.Id));
                         }
                         else
                         {
-                            world = new World(grid.Width, grid.Height, seed, settings.BirthOverrides(), square);
-                            if (browserBerryAi)
-                                world.BrowserBerryRules = new BrowserBerryOptions { Walls = noWrap, PreferBerryColors = preferBerryColors };
-                            Snake savedSnake = LoadSavedSnake(savedSnakePath);
-                            if (savedSnake != null)
-                                AdoptSavedSnake(world, savedSnake);
-                            world.StartShow(cast, true, spawn == "random", untilExtinction);
-                            EnsureDistinctGenomes(world);
-                            savedSnakeId = FindResidentId(world);
-                            initial = new HashSet<long>(world.Snakes.Select(snake => snake.Id));
+                            Snake savedSnake = null;
+                            if (continuation == null)
+                            {
+                                world = new World(grid.Width, grid.Height, seed, settings.BirthOverrides(), square);
+                                savedSnake = LoadSavedSnake(savedSnakePath);
+                                if (savedSnake != null) AdoptSavedSnake(world, savedSnake);
+                                world.StartShow(cast, true, spawn == "random", untilExtinction);
+                                EnsureDistinctGenomes(world);
+                                savedSnakeId = FindResidentId(world);
+                            }
+                            else
+                            {
+                                world = continuation.World;
+                                world.SourceRunFolder = continuation.Folder;
+                                world.SourceRunTick = world.Ticks;
+                                world.ShowSeconds = 0;
+                                world.ShowMoves = 0;
+                                world.ShowComplete = false;
+                                world.ShowLogOffset = 0;
+                                world.ShowNoRespawn = true;
+                                world.ShowUntilExtinction = untilExtinction;
+                                world.ShowGoal = untilExtinction ? 0 : World.ShowTarget;
+                                seed = world.ShowSeed;
+                                savedSnakeId = continuation.Progress.SavedSnakeId;
+                            }
+                            world.BrowserBerryRules = browserBerryAi ? new BrowserBerryOptions
+                            {
+                                Walls = noWrap, PreferBerryColors = preferBerryColors, LifelongBond = lifelongBond
+                            } : null;
+                            world.FallingDamage = fallingDamage;
+                            world.FlashFallLanding = flashFallLanding;
 
                             Console.WriteLine("background " + background + " " + source.Width + "x" + source.Height);
                             Console.WriteLine("grid " + grid.Width + "x" + grid.Height + " square " + square +
@@ -378,17 +516,19 @@ namespace Znake.Headless
                             Console.WriteLine("game clock " + gameClockStart.ToString("o", CultureInfo.InvariantCulture) +
                                 (untilExtinction ? " until extinction" : " duration " + Format(seconds) + " steps " + totalSteps) +
                                 " pace " + (pace > 0 ? pace.ToString("0.###", CultureInfo.InvariantCulture) + "x" : "unlimited"));
-                            WriteRunInfo(folder, background, seconds, totalSteps, gameClockStart, world.Snakes.Count,
+                            WriteRunInfo(folder, background, seconds, totalSteps, gameClockStart, cast,
                                 seed, square, grid.Width, grid.Height, snapshot, progress, statusEvery, pace,
-                                spawn, savedSnakePath, untilExtinction, world.BrowserBerryRules);
+                                spawn, savedSnakePath, world);
                             WriteScripts(folder, replayExe, mp4, background, seconds, cast, square, seed, snapshot, progress,
-                                statusEvery, pace, spawn, hold, fps, savedSnakePath, untilExtinction, world.BrowserBerryRules);
+                                statusEvery, pace, spawn, hold, fps, savedSnakePath, world);
                         }
 
+                        initial = new HashSet<long>(world.ShowFounders ??
+                            world.Snakes.Where(snake => snake.Id <= cast).Select(snake => snake.Id).ToList());
                         double lastNight = Daylight.NightAt(gameClockStart.AddSeconds(gameSeconds), null, null);
                         using (ShowLog log = ShowLog.Open(folder, snapshot,
                             appendCompletion: untilExtinction || (resume && !world.ShowComplete),
-                            checkpointOffset: untilExtinction ? world.ShowLogOffset : 0))
+                            checkpointOffset: world.ShowLogOffset))
                         {
                             if (!resume || log.StartedNew)
                             {
@@ -397,13 +537,13 @@ namespace Znake.Headless
                                 log.Record(world, 0, true, lastNight);
                             }
 
-                            state = untilExtinction && world.Snakes.Count == 0 ? "extinct" : "running";
+                            state = world.IsExtinct ? "extinct" : "running";
                             SaveCheckpoint(store, world, log);
                             WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds, 0, seconds,
                                 totalSteps, steps, pace, rate, square, spawn, world, initial, savedSnakeId,
                                 seed, background, logPath, mp4, replayScript, stopFile);
                             AppendSeries(seriesPath, gameSeconds, 0, steps, world, initial, savedSnakeId);
-                            WriteStatus(folder, state, 0, gameSeconds, seconds, world, cast, initial.Count, rate);
+                            WriteStatus(folder, state, 0, gameSeconds, seconds, world, cast, CountOriginal(world, initial), rate);
                             clock.Start();
                             long startingSteps = steps;
                             double nextProgress = 0, nextStatus = 0;
@@ -440,7 +580,7 @@ namespace Znake.Headless
                                     log.Record(world, rate, false, lastNight);
                                     if (world.ShowComplete)
                                     {
-                                        state = world.Snakes.Count == 0 ? "extinct" : "complete";
+                                        state = world.IsExtinct ? "extinct" : "complete";
                                         break;
                                     }
                                 }
@@ -477,7 +617,7 @@ namespace Znake.Headless
                             world.ShowSeconds = gameSeconds;
                             if (state == "stopped")
                                 world.ShowComplete = false;
-                            else if (state != "extinct" && state != "complete")
+                            else
                                 world.ShowComplete = true;
 
                             if (!untilExtinction) log.Record(world, rate, true, lastNight);
@@ -551,7 +691,7 @@ namespace Znake.Headless
 
         private static void SaveCheckpoint(StateStore store, World world, ShowLog log)
         {
-            if (world.ShowUntilExtinction) world.ShowLogOffset = log.CheckpointOffset();
+            world.ShowLogOffset = log.CheckpointOffset();
             store.Save(world, DateTime.UtcNow);
         }
 
@@ -681,6 +821,10 @@ namespace Znake.Headless
                 Status = state,
                 UntilExtinction = world.ShowUntilExtinction,
                 BrowserBerryRules = world.BrowserBerryRules,
+                FallingDamage = world.FallingDamage,
+                FlashFallLanding = world.FlashFallLanding,
+                SourceFolder = world.SourceRunFolder,
+                SourceTick = world.SourceRunTick,
                 StopFile = stopFile,
                 StartedUtc = startedUtc,
                 UpdatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
@@ -757,8 +901,9 @@ namespace Znake.Headless
         private static void WriteRunInfo(string folder, string background, double seconds,
             long totalSteps, DateTimeOffset gameClockStart, int cast, uint seed, int square,
             int width, int height, double snapshot, double progress, double statusEvery, double pace,
-            string spawn, string savedSnakePath, bool untilExtinction, BrowserBerryOptions browserOptions)
+            string spawn, string savedSnakePath, World world)
         {
+            BrowserBerryOptions browserOptions = world.BrowserBerryRules;
             string[] lines =
             {
                 "startedUtc=" + DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
@@ -766,7 +911,7 @@ namespace Znake.Headless
                 "background=" + Path.GetFullPath(background),
                 "gameSeconds=" + seconds.ToString(CultureInfo.InvariantCulture),
                 "totalSteps=" + totalSteps.ToString(CultureInfo.InvariantCulture),
-                "untilExtinction=" + (untilExtinction ? "true" : "false"),
+                "untilExtinction=" + (world.ShowUntilExtinction ? "true" : "false"),
                 "cast=" + cast.ToString(CultureInfo.InvariantCulture),
                 "seed=" + seed.ToString(CultureInfo.InvariantCulture),
                 "square=" + square.ToString(CultureInfo.InvariantCulture),
@@ -774,6 +919,11 @@ namespace Znake.Headless
                 "browserBerryAi=" + (browserOptions == null ? "false" : "true"),
                 "wrapEdges=" + (browserOptions != null && !browserOptions.Walls ? "true" : "false"),
                 "preferBerryColors=" + (browserOptions != null && browserOptions.PreferBerryColors ? "true" : "false"),
+                "lifelongBond=" + (browserOptions != null && browserOptions.LifelongBond ? "true" : "false"),
+                "fallingDamage=" + (world.FallingDamage ? "true" : "false"),
+                "flashFallLanding=" + (world.FlashFallLanding ? "true" : "false"),
+                "sourceFolder=" + world.SourceRunFolder,
+                "sourceTick=" + world.SourceRunTick,
                 "grid=" + width.ToString(CultureInfo.InvariantCulture) + "x" +
                     height.ToString(CultureInfo.InvariantCulture),
                 "snapshotSeconds=" + snapshot.ToString(CultureInfo.InvariantCulture),
@@ -790,9 +940,10 @@ namespace Znake.Headless
 
         private static void WriteScripts(string folder, string replayExe, string mp4, string background, double seconds,
             int cast, int square, uint seed, double snapshot, double progress, double statusEvery,
-            double pace, string spawn, double hold, double fps, string savedSnakePath, bool untilExtinction,
-            BrowserBerryOptions browserOptions)
+            double pace, string spawn, double hold, double fps, string savedSnakePath, World world)
         {
+            bool untilExtinction = world.ShowUntilExtinction;
+            bool resume = untilExtinction || world.SourceRunFolder != null;
             string replay =
                 "$ErrorActionPreference = 'Stop'" + Environment.NewLine +
                 "$here = Split-Path -Parent $MyInvocation.MyCommand.Path" + Environment.NewLine +
@@ -810,14 +961,16 @@ namespace Znake.Headless
                 "$here = Split-Path -Parent $MyInvocation.MyCommand.Path" + Environment.NewLine +
                 "& " + QuoteSingle(Path.GetFullPath(typeof(Program).Assembly.Location)) +
                 " --folder $here" +
-                (untilExtinction ? " --resume --until-extinction" :
+                (resume ? " --resume" + (untilExtinction ? " --until-extinction" : "") :
                     " --background " + QuoteSingle(Path.GetFullPath(background)) +
                     " --seconds " + seconds.ToString(CultureInfo.InvariantCulture)) +
                 " --cast " + cast.ToString(CultureInfo.InvariantCulture) +
                 " --square " + square.ToString(CultureInfo.InvariantCulture) +
                 " --seed " + seed.ToString(CultureInfo.InvariantCulture) +
                 " --spawn " + spawn +
-                (browserOptions != null && !untilExtinction ? browserOptions.Arguments : "") +
+                (world.BrowserBerryRules != null && !resume ? world.BrowserBerryRules.Arguments : "") +
+                (world.FallingDamage && !resume ? " --falling-damage" : "") +
+                (world.FlashFallLanding && !resume ? " --flash-fall-landing" : "") +
                 " --snapshot " + snapshot.ToString(CultureInfo.InvariantCulture) +
                 " --progress " + progress.ToString(CultureInfo.InvariantCulture) +
                 " --status " + statusEvery.ToString(CultureInfo.InvariantCulture) +

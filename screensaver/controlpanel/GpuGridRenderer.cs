@@ -159,19 +159,22 @@ namespace Znake.ControlPanel
                 {
                     foreach (Znake.Replay.Body body in snap.Bodies)
                     {
-                        if (body.Points == null || body.Points.Count == 0 || body.VisionRadius <= 0) continue;
-                        Znake.Replay.Mark head = body.Points[0];
-                        double radius = Math.Min(100.0, body.VisionRadius) * cell;
-                        double cx = originX + (head.X + 0.5) * cell;
-                        double cy = originY + (head.Y + 0.5) * cell;
-                        byte r = ByteClamp(body.Red), g = ByteClamp(body.Green), b = ByteClamp(body.Blue);
-                        var fill = new SolidColorBrush(System.Windows.Media.Color.FromArgb(AlphaByte(26, layers.VisionOpacity), r, g, b));
-                        fill.Freeze();
-                        var ringBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(AlphaByte(92, layers.VisionOpacity), r, g, b));
-                        ringBrush.Freeze();
-                        var pen = new System.Windows.Media.Pen(ringBrush, 1.25);
-                        pen.Freeze();
-                        ctx.DrawEllipse(fill, pen, new System.Windows.Point(cx, cy), radius, radius);
+                        foreach (var bounds in scene.Start.VisionCircles(body, cell, new System.Drawing.PointF((float)originX, (float)originY)))
+                        {
+                            byte r = ByteClamp(body.Red), g = ByteClamp(body.Green), b = ByteClamp(body.Blue);
+                            SolidColorBrush fill = null;
+                            if (scene.Start.BrowserBerryRules == null)
+                            {
+                                fill = new SolidColorBrush(System.Windows.Media.Color.FromArgb(AlphaByte(26, layers.VisionOpacity), r, g, b));
+                                fill.Freeze();
+                            }
+                            var ringBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(AlphaByte(92, layers.VisionOpacity), r, g, b));
+                            ringBrush.Freeze();
+                            var pen = new System.Windows.Media.Pen(ringBrush, 1.25);
+                            pen.Freeze();
+                            double radius = bounds.Width / 2;
+                            ctx.DrawEllipse(fill, pen, new System.Windows.Point(bounds.Left + radius, bounds.Top + radius), radius, radius);
+                        }
                     }
                 }
 
@@ -229,13 +232,22 @@ namespace Znake.ControlPanel
                             for (int idx = 0; idx < body.Points.Count; idx++)
                             {
                                 Znake.Replay.Mark pt = body.Points[idx];
-                                ctx.DrawRectangle(idx == 0 ? headBrush : bodyBrush, null,
+                                SolidColorBrush brush = idx == 0 ? headBrush : bodyBrush;
+                                double opacity = body.Opacity(idx);
+                                if (opacity < 1)
+                                {
+                                    brush = brush.Clone();
+                                    brush.Opacity = opacity;
+                                    brush.Freeze();
+                                }
+                                ctx.DrawRectangle(brush, null,
                                     new Rect(originX + pt.X * cell, originY + pt.Y * cell, size, size));
                             }
                             if (body.Resident)
                             {
                                 Znake.Replay.Mark head = body.Points[0];
-                                var resBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(alpha, 250, 236, 160));
+                                var resBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(
+                                    AlphaByte(alpha, (float)body.Opacity(0)), 250, 236, 160));
                                 resBrush.Freeze();
                                 var resPen = new System.Windows.Media.Pen(resBrush, 1.5);
                                 resPen.Freeze();
@@ -244,6 +256,10 @@ namespace Znake.ControlPanel
                         }
                     }
                 }
+                if (snap.FallFlash != null)
+                    foreach (Cell landing in snap.FallFlash.Landings)
+                        ctx.DrawRectangle(System.Windows.Media.Brushes.White, null, new Rect(originX + landing.X * cell,
+                            originY + landing.Y * cell, cell, cell));
             }
             finally
             {

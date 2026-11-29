@@ -12,6 +12,7 @@ namespace Znake.ControlPanel
     {
         private AppSettings settings;
         private readonly HistoryStore history;
+        private bool browserBerryExport;
         private string sourceFolder;
 
         // controls
@@ -44,6 +45,14 @@ namespace Znake.ControlPanel
             sourceFolder = folder;
             if (!String.IsNullOrEmpty(folder))
                 txtMp4.Text = Path.Combine(folder, "output.mp4");
+            browserBerryExport = false;
+            if (!String.IsNullOrEmpty(folder))
+            {
+                var log = new LogTail(Path.Combine(folder, "show.log.jsonl"));
+                var start = log.ReadStart();
+                browserBerryExport = start != null && start.BrowserBerryRules != null;
+            }
+            chkVision.Checked = browserBerryExport ? settings.BurnBabyVisionOverlay : settings.BurnVisionOverlay;
             btnRender.Enabled = !IsRendering && !String.IsNullOrEmpty(folder) && Directory.Exists(folder);
         }
 
@@ -136,7 +145,8 @@ namespace Znake.ControlPanel
                 // persist to AppSettings
                 settings.RenderFps     = fps;
                 settings.PlaybackSpeed = speed;
-                settings.BurnVisionOverlay = vision;
+                if (browserBerryExport) settings.BurnBabyVisionOverlay = vision;
+                else settings.BurnVisionOverlay = vision;
                 settings.EncoderMode   = enc;
 
                 if (RenderComplete != null) RenderComplete(this, EventArgs.Empty);
@@ -215,7 +225,7 @@ namespace Znake.ControlPanel
             SelectItem(cmbFps, settings.RenderFps.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture), "12.5");
             SelectItem(cmbSpeed, settings.PlaybackSpeed.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture), "1");
             SelectItem(cmbEncoder, settings.EncoderMode, "auto");
-            chkVision.Checked = settings.BurnVisionOverlay;
+            chkVision.Checked = browserBerryExport ? settings.BurnBabyVisionOverlay : settings.BurnVisionOverlay;
         }
 
         private static void SelectItem(ComboBox combo, string value, string fallback)

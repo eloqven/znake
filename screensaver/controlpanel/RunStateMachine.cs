@@ -24,6 +24,7 @@ namespace Znake.ControlPanel
         public bool CanNewRun { get { return State != RunStepState.Running; } }
         public bool CanRender { get { return State == RunStepState.Stopped || State == RunStepState.CompletedExtinction || State == RunStepState.CompletedTimeLimit; } }
         public bool CanResume { get { return State == RunStepState.Stopped || State == RunStepState.CompletedTimeLimit; } }
+        public bool CanContinue { get { return CanRender; } }
         public bool ShowCompletionBanner { get { return State == RunStepState.CompletedExtinction || State == RunStepState.CompletedTimeLimit; } }
 
         public void BeginRun()

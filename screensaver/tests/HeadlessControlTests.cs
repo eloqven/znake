@@ -4,6 +4,8 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Runtime.Serialization.Json;
+using System.Text;
 using System.Threading;
 
 namespace Znake.Tests
@@ -20,8 +22,11 @@ namespace Znake.Tests
             ResumeRejectsInvalidManualCheckpointEdit();
             ZeroResidentNoRespawnShowCheckpointsCleanly();
             ExtinctionStillHatchesAndIgnoresMoveTargets();
+            ABoardWithOnlyAnEggIsStillAlive();
             ExtinctionRunResumesFromItsReplayOffset();
             BrowserBerryOptionsSurviveResume();
+            ContinuationUsesTheCommittedWorld(false);
+            ContinuationUsesTheCommittedWorld(true);
         }
 
         private static void BrowserBerryOptionsSurviveResume()
@@ -36,17 +41,154 @@ namespace Znake.Tests
                 {
                     "--folder", folder, "--background", background, "--cast", "1", "--square", "8",
                     "--saved-snake", Path.Combine(folder, "none.json"),
-                    "--spawn", "random", "--seconds", "0.16", "--no-replay", "--browser-berry-ai", "--no-wrap", "--prefer-berry-colors"
+                    "--spawn", "random", "--seconds", "0.16", "--no-replay", "--browser-berry-ai", "--no-wrap",
+                    "--prefer-berry-colors", "--lifelong-bond", "--falling-damage", "--flash-fall-landing"
                 });
                 TestRunner.Check(fresh == 0 && File.ReadAllText(Path.Combine(folder, "run.ps1")).Contains(
                     "--browser-berry-ai --no-wrap --prefer-berry-colors"), "Headless start records the selected AI options");
                 int resumed = Znake.Headless.Program.Run(new[] { "--folder", folder, "--resume", "--seconds", "0.32", "--no-replay" });
                 var progress = JsonFiles.Read<Znake.Headless.ProgressRecord>(Path.Combine(folder, "progress.json"), false);
                 TestRunner.Check(resumed == 0 && progress.Steps == 4 && progress.BrowserBerryRules != null &&
-                    progress.BrowserBerryRules.Walls && progress.BrowserBerryRules.PreferBerryColors,
+                    progress.BrowserBerryRules.Walls && progress.BrowserBerryRules.PreferBerryColors &&
+                    progress.BrowserBerryRules.LifelongBond && progress.FallingDamage && progress.FlashFallLanding,
                     "The runner restores the original AI options on checkpoint resume");
             }
             finally { Directory.Delete(folder, true); }
+        }
+
+        private static void ContinuationUsesTheCommittedWorld(bool stopSource)
+        {
+            string root = Path.Combine(Path.GetTempPath(), "Znake-continue-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                string source = Path.Combine(root, "source");
+                string target = Path.Combine(root, "target");
+                string resume = Path.Combine(root, "resume");
+                string alternate = Path.Combine(root, "alternate");
+                string background = Path.Combine(root, "background.png");
+                string stopFile = Path.Combine(root, "stop.flag");
+                WriteSolidPng(background, 160, 120, Color.FromArgb(54, 177, 80));
+                if (stopSource) File.WriteAllText(stopFile, "stop");
+                TestRunner.Check(Znake.Headless.Program.Run(new[]
+                {
+                    "--folder", source, "--background", background, "--saved-snake", Path.Combine(root, "none.json"),
+                    "--cast", "1", "--square", "8", "--spawn", "random", "--seconds", "0.24",
+                    "--snapshot", "0.08", "--browser-berry-ai", "--falling-damage", "--stop-file", stopFile, "--no-replay"
+                }) == 0, "Prepare a committed source run");
+                string progressPath = Path.Combine(source, "progress.json");
+                var originalProgress = JsonFiles.Read<Znake.Headless.ProgressRecord>(progressPath, false);
+                TestRunner.Check(originalProgress.Status == (stopSource ? "stopped" : "time-limit"),
+                    "Check the source reached the intended terminal state");
+                World original;
+                using (StateStore store = StateStore.Open(source))
+                {
+                    original = store.Load(DateTime.UtcNow, false, false);
+                    Snake snake = original.Snakes.Single();
+                    snake.QueueFruitGrowth(1.35);
+                    snake.Genes[Gene.FruitGrowthOpacity] = 1.35;
+                    original.Eggs = new Dictionary<long, Egg> { { snake.Id, new Egg
+                    {
+                        Parent = SpeciesTemplate.FromSnake(snake), Position = new Cell(2, 3),
+                        DueUtcTicks = DateTimeOffset.Parse(originalProgress.GameClockStart).AddHours(1).UtcTicks
+                    } } };
+                    store.Save(original, DateTime.UtcNow);
+                }
+                var sourceBytes = Directory.GetFiles(source).ToDictionary(path => Path.GetFileName(path), File.ReadAllBytes);
+                Directory.CreateDirectory(resume);
+                foreach (var file in sourceBytes) File.WriteAllBytes(Path.Combine(resume, file.Key), file.Value);
+
+                TestRunner.Check(Znake.Headless.Program.Run(new[]
+                {
+                    "--continue-from", source, "--folder", target, "--seconds", "0.08", "--snapshot", "0.08",
+                    "--browser-berry-ai", "--falling-damage", "--pace", "1", "--no-replay"
+                }) == 0, "Continue a finalized source in a new folder");
+                var result = JsonFiles.Read<Znake.Headless.ProgressRecord>(Path.Combine(target, "progress.json"), false);
+                TestRunner.Check(result.Status == "time-limit" && result.GameSeconds == World.StepSeconds &&
+                    result.Tick == original.Ticks + 1 && result.SourceTick == original.Ticks &&
+                    result.SourceFolder == source && result.Pace == 1,
+                    "The new run records its source and restarts the reporting clock and duration");
+                TestRunner.Check(DateTimeOffset.Parse(result.GameClockStart) ==
+                    DateTimeOffset.Parse(originalProgress.GameClockStart).AddSeconds(original.ShowSeconds),
+                    "Continuation starts its game clock at the saved biological time");
+                TestRunner.Check(sourceBytes.All(file => File.ReadAllBytes(Path.Combine(source, file.Key)).SequenceEqual(file.Value)),
+                    "Continuation leaves all source bytes intact");
+                var start = new Znake.ControlPanel.LogTail(Path.Combine(target, "show.log.jsonl"));
+                TestRunner.Check(start.ReadStart().InitialTick == original.Ticks && start.ReadStart().SourceFolder == source,
+                    "Replay metadata identifies the inherited tick and folder");
+                string opening = File.ReadLines(Path.Combine(target, "show.log.jsonl")).Skip(1).First();
+                using (var openingData = new MemoryStream(Encoding.UTF8.GetBytes(opening)))
+                {
+                    var serializer = new DataContractJsonSerializer(typeof(Znake.Replay.Record));
+                    var frame = (Znake.Replay.Record)serializer.ReadObject(openingData);
+                    Snake inherited = original.Snakes.Single();
+                    var body = frame.Bodies.Single();
+                    var egg = frame.Eggs.Single();
+                    TestRunner.Check(frame.Tick == original.Ticks && frame.VisibleSeconds == 0 && frame.Moves == 0 &&
+                        body.Id == inherited.Id && body.Points.Select(point => new Cell(point.X, point.Y)).SequenceEqual(inherited.Body) &&
+                        new Cell(egg.X, egg.Y).Equals(original.Eggs.Single().Value.Position),
+                        "The first replay snapshot matches the inherited snake and egg before the first new move");
+                }
+
+                string extended = (original.ShowSeconds + World.StepSeconds).ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                TestRunner.Check(Znake.Headless.Program.Run(new[]
+                {
+                    "--resume", "--folder", resume, "--seconds", extended, "--snapshot", "0.08", "--no-replay"
+                }) == 0, "Advance an equivalent in-place resume by one turn");
+                using (var targetStore = StateStore.Open(target))
+                using (var resumeStore = StateStore.Open(resume))
+                {
+                    World continued = targetStore.Load(DateTime.UtcNow, false, false);
+                    World resumed = resumeStore.Load(DateTime.UtcNow, false, false);
+                    Snake a = continued.Snakes.Single(), b = resumed.Snakes.Single();
+                    TestRunner.Check(continued.RandomState == resumed.RandomState && continued.Ticks == resumed.Ticks &&
+                        continued.NextId == resumed.NextId && a.Id == b.Id && a.Body.SequenceEqual(b.Body) &&
+                        a.Genes.Values.SequenceEqual(b.Genes.Values) &&
+                        a.FruitGrowthAwards.Single().WholeSquares == b.FruitGrowthAwards.Single().WholeSquares &&
+                        a.FruitGrowthAwards.Single().PartialSquare == b.FruitGrowthAwards.Single().PartialSquare &&
+                        a.Energy == b.Energy && a.Stress == b.Stress && continued.Eggs.Single().Value.DueUtcTicks ==
+                        resumed.Eggs.Single().Value.DueUtcTicks,
+                        "Continuation and equivalent resume produce the same first new turn");
+                }
+
+                string replacement = Path.Combine(root, "replacement.png");
+                WriteSolidPng(replacement, 16, 16, Color.White);
+                TestRunner.Check(Znake.Headless.Program.Run(new[] { "--continue-from", source, "--folder", alternate,
+                    "--background", replacement, "--seconds", "0.08", "--no-replay" }) != 0 && !Directory.Exists(alternate),
+                    "Reject an incompatible replacement before creating the output");
+                WriteSolidPng(replacement, 160, 120, Color.DarkGreen);
+                TestRunner.Check(Znake.Headless.Program.Run(new[] { "--continue-from", source, "--folder", alternate,
+                    "--background", replacement, "--seconds", "0.08", "--flash-fall-landing", "--no-replay" }) == 0,
+                    "A continuation can change the background and explicitly disable previously active rules");
+                var changed = JsonFiles.Read<Znake.Headless.ProgressRecord>(Path.Combine(alternate, "progress.json"), false);
+                using (var image = new Bitmap(Path.Combine(alternate, "show.first-frame.png")))
+                    TestRunner.Check(!changed.FallingDamage && changed.FlashFallLanding && changed.BrowserBerryRules == null &&
+                        image.GetPixel(0, 0).ToArgb() == Color.DarkGreen.ToArgb(),
+                        "The new rules and explicitly selected background take effect");
+                using (StateStore owner = StateStore.Open(source))
+                    TestRunner.Check(Znake.Headless.Program.Run(new[] { "--continue-from", source, "--folder",
+                        Path.Combine(root, "locked"), "--seconds", "0.08", "--no-replay" }) != 0,
+                        "The continuation rejects a source held by an active owner");
+
+                if (!stopSource)
+                {
+                    originalProgress.Status = "running";
+                    JsonFiles.Write(progressPath, null, originalProgress, false);
+                    TestRunner.Check(ContinuationRejected(source, "still active"), "An active progress record cannot be a continuation source");
+                    File.WriteAllBytes(progressPath, sourceBytes["progress.json"]);
+                    File.WriteAllText(Path.Combine(source, "world.json"), "{\"version\":");
+                    TestRunner.Check(ContinuationRejected(source, "No complete Znake checkpoint"),
+                        "A corrupt latest checkpoint cannot continue from its valid backup");
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static bool ContinuationRejected(string folder, string reason)
+        {
+            try { Znake.Headless.ContinuationSource.Load(folder, null); }
+            catch (InvalidDataException error) { return error.Message.Contains(reason); }
+            return false;
         }
 
         private static void ExtinctionStillHatchesAndIgnoresMoveTargets()
@@ -64,6 +206,27 @@ namespace Znake.Tests
             world.Step(ColorGrid.Uniform(8, 8, resident.Skin), 0, clock);
             TestRunner.Check(!world.ShowComplete && world.Snakes.Count == 2 && world.Eggs.Count == 0,
                 "Extinction mode continues past the move target and permits only the normal hatch");
+        }
+
+        private static void ABoardWithOnlyAnEggIsStillAlive()
+        {
+            var world = new World(8, 8, 44, null, 8);
+            world.StartShow(1, randomSpawn: true, untilExtinction: true);
+            Snake founder = world.Snakes.Single();
+            DateTimeOffset moon = DateTimeOffset.UtcNow;
+            world.Eggs = new Dictionary<long, Egg> { { founder.Id, new Egg
+            {
+                Parent = SpeciesTemplate.FromSnake(founder), Position = new Cell(2, 2), DueUtcTicks = moon.UtcTicks
+            } } };
+            world.Snakes.Clear();
+            ColorGrid field = ColorGrid.Uniform(8, 8, founder.Skin);
+            world.Step(field, 0, moon.AddSeconds(-1));
+            TestRunner.Check(!world.IsExtinct && !world.ShowComplete && world.Snakes.Count == 0,
+                "A viable orphan egg keeps an empty board running before its deadline");
+            world.Step(field, 0, moon);
+            TestRunner.Check(world.Snakes.Count == 1 && world.Snakes[0].Id != founder.Id &&
+                world.ShowFounders.Single() == founder.Id && world.Eggs.Count == 0,
+                "A waiting orphan hatches without replacing the historical founder list");
         }
 
         private static void ExtinctionRunResumesFromItsReplayOffset()
@@ -101,6 +264,8 @@ namespace Znake.Tests
                 int terminalExit = Znake.Headless.Program.Run(new[] { "--folder", folder, "--resume", "--no-replay" });
                 TestRunner.Check(terminalExit == 0 && File.ReadAllLines(logPath).SequenceEqual(lines),
                     "Resuming an extinct checkpoint leaves the final tick and replay intact");
+                TestRunner.Check(ContinuationRejected(folder, "no living snakes or viable eggs"),
+                    "A fully extinct committed source cannot start a continuation");
             }
             finally
             {

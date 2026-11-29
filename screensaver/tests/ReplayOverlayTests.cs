@@ -15,9 +15,67 @@ namespace Znake.Tests
         {
             SnapshotCarriesEffectiveVisionRadiusIncludingZero();
             VisionOverlayDrawsOnlyAroundLivingSnakes();
+            BabyVisionIgnoresLegacyWholeBoardRadius();
+            FallsExpireBetweenSnapshots();
             SpeedAndDoubleFpsFormatCorrectly();
             CpuEncoderFallbackProducesValidMp4();
             ExtinctionStreamsAllStepsWithinGameTime();
+        }
+
+        private static void BabyVisionIgnoresLegacyWholeBoardRadius()
+        {
+            var start = new Znake.Replay.Record
+            {
+                Width = 20, Height = 14, Square = 10,
+                BrowserBerryRules = new BrowserBerryOptions { Walls = true }
+            };
+            var body = new Znake.Replay.Body
+            {
+                VisionRadius = 100, Red = 255,
+                Points = new List<Znake.Replay.Mark> { new Znake.Replay.Mark { X = 0, Y = 7 } }
+            };
+            TestRunner.Check(!start.VisionCircles(body, 10, Point.Empty).Any(),
+                "Legacy Browser Berry logs and independent adults draw no whole-board overlay");
+            body.BabyRadius = 1.5;
+            RectangleF circle = start.VisionCircles(body, 10, Point.Empty).Single();
+            TestRunner.Check(circle.Width == 30 && circle.X == -10,
+                "A dependent baby's circle uses its exact forage radius at the wall");
+            start.BrowserBerryRules.Walls = false;
+            TestRunner.Check(start.VisionCircles(body, 10, Point.Empty).Any(bounds => bounds.X == 190),
+                "A vision outline that crosses a wrap edge continues at the opposite edge");
+        }
+
+        private static void FallsExpireBetweenSnapshots()
+        {
+            const int initialTick = 250;
+            var scenes = new List<Znake.Replay.Record>
+            {
+                new Znake.Replay.Record { Tick = initialTick },
+                new Znake.Replay.Record { Tick = initialTick + 8 }
+            };
+            long[] frames = { 0, 7 };
+            var fall = new FallFlash { Tick = initialTick + 3, Landings = new List<Cell> { new Cell(15, 9) } };
+            Znake.Replay.Program.AddFallFrames(ref scenes, ref frames, 8, new List<FallFlash> { fall },
+                12.5, 1, true, initialTick);
+            TestRunner.Check(frames.SequenceEqual(new long[] { 0, 3, 4, 7 }) &&
+                scenes[1].FallFlash == fall && scenes[1].Tick == initialTick &&
+                scenes[2].FallFlash == null, "Fall display starts and expires for exactly one turn between snapshots");
+            var start = new Znake.Replay.Record { Width = 20, Height = 14, Square = 10 };
+            using (var bitmap = new Bitmap(200, 140))
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.Clear(Color.Black);
+                Znake.Replay.Program.DrawScene(graphics, start, scenes[0]);
+                int normal = bitmap.GetPixel(155, 95).ToArgb();
+                graphics.Clear(Color.Black);
+                Znake.Replay.Program.DrawScene(graphics, start, scenes[1]);
+                TestRunner.Check(bitmap.GetPixel(155, 95).ToArgb() == Color.White.ToArgb(),
+                    "Replay paints the actual landing tile bright white");
+                graphics.Clear(Color.Black);
+                Znake.Replay.Program.DrawScene(graphics, start, scenes[2]);
+                TestRunner.Check(bitmap.GetPixel(155, 95).ToArgb() == normal,
+                    "The next game turn restores the normal tile");
+            }
         }
 
         private static void SnapshotCarriesEffectiveVisionRadiusIncludingZero()

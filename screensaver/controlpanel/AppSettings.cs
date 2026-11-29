@@ -8,6 +8,7 @@ namespace Znake.ControlPanel
     internal sealed class SetupConfig
     {
         [DataMember(Name = "backgroundPath")] public string BackgroundPath = "";
+        [DataMember(Name = "backgroundSelectedUtc", EmitDefaultValue = false)] public string BackgroundSelectedUtc;
         [DataMember(Name = "square")] public int Square = 8;
         [DataMember(Name = "cast")] public int Cast = 89;
         [DataMember(Name = "seed")] public uint Seed = 20261127;
@@ -17,6 +18,8 @@ namespace Znake.ControlPanel
         [DataMember(Name = "pace")] public double Pace = 0;
         [DataMember(Name = "spawnMode")] public string SpawnMode = "edge";
         [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
+        [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
+        [DataMember(Name = "flashFallLanding", EmitDefaultValue = false)] public bool FlashFallLanding;
         [DataMember(Name = "outputRoot")] public string OutputRoot = "";
 
         public SetupConfig Clone()
@@ -24,6 +27,7 @@ namespace Znake.ControlPanel
             return new SetupConfig
             {
                 BackgroundPath = BackgroundPath,
+                BackgroundSelectedUtc = BackgroundSelectedUtc,
                 Square = Square,
                 Cast = Cast,
                 Seed = Seed,
@@ -35,8 +39,11 @@ namespace Znake.ControlPanel
                 BrowserBerryRules = BrowserBerryRules == null ? null : new BrowserBerryOptions
                 {
                     Walls = BrowserBerryRules.Walls,
-                    PreferBerryColors = BrowserBerryRules.PreferBerryColors
+                    PreferBerryColors = BrowserBerryRules.PreferBerryColors,
+                    LifelongBond = BrowserBerryRules.LifelongBond
                 },
+                FallingDamage = FallingDamage,
+                FlashFallLanding = FlashFallLanding,
                 OutputRoot = OutputRoot
             };
         }
@@ -97,6 +104,7 @@ namespace Znake.ControlPanel
         [DataMember(Name = "renderFps")] public double RenderFps = 12.5;
         [DataMember(Name = "playbackSpeed")] public double PlaybackSpeed = 1.0;
         [DataMember(Name = "burnVisionOverlay")] public bool BurnVisionOverlay = true;
+        [DataMember(Name = "burnBabyVisionOverlay", EmitDefaultValue = false)] public bool BurnBabyVisionOverlay = false;
         [DataMember(Name = "encoderMode")] public string EncoderMode = "auto";
         [DataMember(Name = "runnerExeOverride")] public string RunnerExeOverride = "";
         [DataMember(Name = "replayExeOverride")] public string ReplayExeOverride = "";

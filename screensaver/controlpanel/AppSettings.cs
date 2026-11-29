@@ -21,6 +21,7 @@ namespace Znake.ControlPanel
         [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
         [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
         [DataMember(Name = "flashFallLanding", EmitDefaultValue = false)] public bool FlashFallLanding;
+        [DataMember(Name = "vineShrinkRate", EmitDefaultValue = false)] public double VineShrinkRate = 1.0;
         [DataMember(Name = "outputRoot")] public string OutputRoot = "";
 
         public SetupConfig Clone()
@@ -46,6 +47,7 @@ namespace Znake.ControlPanel
                 },
                 FallingDamage = FallingDamage,
                 FlashFallLanding = FlashFallLanding,
+                VineShrinkRate = VineShrinkRate,
                 OutputRoot = OutputRoot
             };
         }
@@ -77,6 +79,7 @@ namespace Znake.ControlPanel
             if (SnapshotSeconds <= 0) SnapshotSeconds = 1;
             if (Pace < 0) Pace = 0;
             if (SpawnMode != "edge" && SpawnMode != "random") SpawnMode = "edge";
+            if (VineShrinkRate <= 0) VineShrinkRate = 1.0;
             if (String.IsNullOrWhiteSpace(SavedSnakePath)) SavedSnakePath = defaults.SavedSnakePath;
             if (String.IsNullOrWhiteSpace(OutputRoot)) OutputRoot = defaults.OutputRoot;
             if (BackgroundPath == null) BackgroundPath = "";

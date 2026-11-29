@@ -36,6 +36,9 @@ namespace Znake
         [DataMember] public Rgb FruitColor;
         [DataMember] public double NextFruitIn;
         [DataMember(EmitDefaultValue = false)] public bool Inactive;
+        [DataMember(EmitDefaultValue = false)] public Cell? LastSquare1;
+        [DataMember(EmitDefaultValue = false)] public Cell? LastSquare2;
+        [DataMember(EmitDefaultValue = false)] public double TurnsSinceFruitOrDeath;
 
         public Vine(long id, Genome genes, Rgb color)
         {
@@ -84,6 +87,10 @@ namespace Znake
     {
         private const double FruitNutrients = 1;
         private const double MinimumSquareNutrients = 0.00005;
+        private const double VineDeathSnakeChance = 1.0 / 987.0;
+
+        // Vine shrink multiplier, tuned by the Control Panel slider (1.0 = normal decay).
+        public static double VineShrinkRate = 1.0;
 
         public static double LifeInfluence(Genome genome, double night)
         {
@@ -148,13 +155,40 @@ namespace Znake
             {
                 bool active = world.WidgetSquare == 0 || IsActive(vine);
                 int fruits = world.Fruits.Count(fruit => fruit.VineId == vine.Id);
-                double decay = (active ? DecayRate(vine.Genes, night, fruits) : 0.05) * seconds;
+                double decay = (active ? DecayRate(vine.Genes, night, fruits) : 0.05) * seconds * VineShrinkRate;
+
+                // Track squares lost this turn so the vine remembers its last 2 squares.
+                var removedSquares = new List<VineSquare>();
                 foreach (VineSquare square in vine.Squares)
+                {
                     square.Nutrients = Math.Max(0, square.Nutrients - square.Peak * decay);
-                vine.Squares.RemoveAll(square => square.Nutrients <= MinimumSquareNutrients);
+                    if (square.Nutrients <= MinimumSquareNutrients)
+                        removedSquares.Add(square);
+                }
+                foreach (VineSquare square in removedSquares)
+                {
+                    vine.Squares.Remove(square);
+                    vine.LastSquare2 = vine.LastSquare1;
+                    vine.LastSquare1 = square.Position;
+                }
+
+                if (fruits > 0) vine.TurnsSinceFruitOrDeath = 0;
+                else vine.TurnsSinceFruitOrDeath += seconds;
+
                 if (world.WidgetSquare != 0 && !IsActive(vine))
                 {
                     vine.Inactive = true;
+                    continue;
+                }
+
+                // Vines never die — they only shrink. An empty vine persists and may birth a snake.
+                if (vine.Squares.Count == 0)
+                {
+                    if (world.RandomState % 987u == 0 &&
+                        vine.LastSquare1.HasValue && vine.LastSquare2.HasValue)
+                    {
+                        SpawnSnakeFromVine(world, vine, vine.LastSquare1.Value, vine.LastSquare2.Value);
+                    }
                     continue;
                 }
 
@@ -163,8 +197,33 @@ namespace Znake
                     MakeFruit(world, vine, night);
             }
 
-            world.Vines.RemoveAll(vine => vine.Squares.Count == 0 &&
-                !world.Fruits.Any(fruit => fruit.VineId == vine.Id));
+            // Vines are never removed for having zero squares; they persist as potential snake sources.
+            world.Vines.RemoveAll(vine => vine.Genes == null || !vine.FruitColor.IsValid());
+        }
+
+        private static void SpawnSnakeFromVine(World world, Vine vine, Cell square1, Cell square2)
+        {
+            // The last two squares become a new 2-tile snake with the vine's genes and color.
+            var body = new List<Cell> { square1, square2 };
+            int heading = 0;
+            var dx = square2.X - square1.X;
+            var dy = square2.Y - square1.Y;
+            for (int d = 0; d < Cell.Directions.Length; d++)
+            {
+                if (Cell.Directions[d].X == dx && Cell.Directions[d].Y == dy)
+                {
+                    heading = d;
+                    break;
+                }
+            }
+            var snake = new Snake(world.NewId(), false, vine.Genes.Copy(), vine.FruitColor, body, heading)
+            {
+                StaysInArena = world.WidgetSquare != 0,
+                Speed = 1
+            };
+            snake.RollColorMutation(null);
+            if (world.NextLayerOrder > 0) world.PlaceInitialLayers(snake);
+            world.Snakes.Add(snake);
         }
 
         private static double DecayRate(Genome genes, double night, int fruits)
@@ -227,7 +286,20 @@ namespace Znake
             }
             else
             {
-                vine.Genes = ChooseSurvivingGenes(vine.Genes, donor.Genes, donor.Skin, night);
+                // Weighted average of colors and genes by size (vine nutrients vs donor length).
+                double vineSize = Math.Max(vine.Nutrition, 1e-6);
+                double donorSize = Math.Max(donor.LargestLength, 1e-6);
+                double total = vineSize + donorSize;
+                double vineWeight = vineSize / total;
+                double donorWeight = donorSize / total;
+
+                vine.FruitColor = new Rgb(
+                    vine.FruitColor.R * vineWeight + donor.Skin.R * donorWeight,
+                    vine.FruitColor.G * vineWeight + donor.Skin.G * donorWeight,
+                    vine.FruitColor.B * vineWeight + donor.Skin.B * donorWeight);
+                vine.Genes = WeightedAverageGenes(vine.Genes, donor.Genes, vineWeight, donorWeight);
+
+                vine.TurnsSinceFruitOrDeath = 0;
                 if (path.All(point => vine.Squares.Any(square => square.Position.Equals(point))))
                 {
                     Cell? edge = FreeNeighbor(death, point => world.Contains(point) &&
@@ -405,6 +477,16 @@ namespace Znake
             }
 
             return selected;
+        }
+
+        private static Genome WeightedAverageGenes(Genome vine, Genome donor, double vineWeight, double donorWeight)
+        {
+            var result = new Genome();
+            for (int index = 0; index < (int)Gene.Count; index++)
+            {
+                result.Values[index] = vine.Values[index] * vineWeight + donor.Values[index] * donorWeight;
+            }
+            return result;
         }
 
         private sealed class SurvivalHabitat

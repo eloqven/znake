@@ -66,7 +66,13 @@ namespace Znake.Tests
             TestRunner.Check(world.Vines.Count == 1 && vine.Id == retainedId && vine.Squares.Count >= 5 &&
                 world.Fruits.Any(fruit => fruit.Id == retainedFruitId && fruit.VineId == vine.Id),
                 "A merge adds path and preserves the original vine and its fruit relationship");
-            TestRunner.Near(vine.Genes[Gene.ColorDrift], 0.04, 1e-9, "Survival can select the lower numeric allele");
+            // Weighted average of the vine's and donor's ColorDrift alleles by size.
+            double vineDriftBefore = vine.Genes[Gene.ColorDrift];
+            double lo = Math.Min(vineDriftBefore, 0.04);
+            double hi = Math.Max(vineDriftBefore, 0.04);
+            TestRunner.Check(vine.Genes[Gene.ColorDrift] >= lo && vine.Genes[Gene.ColorDrift] <= hi,
+                "Snake death blends genes by size: expected between " + lo + " and " + hi +
+                ", got " + vine.Genes[Gene.ColorDrift]);
             TestRunner.Near(world.Fruits[0].Genes[Gene.ColorDrift], 0.8, 1e-9,
                 "An earlier fruit retains its original allele after merge");
 
@@ -75,7 +81,7 @@ namespace Znake.Tests
             TestRunner.Check(world.Vines.Count == 1, "Remaining fruit keeps its vine alive");
             world.Fruits.Clear();
             Ecology.Advance(world, 0.2, 0);
-            TestRunner.Check(world.Vines.Count == 0, "The vine disappears once its color and fruit are gone");
+            TestRunner.Check(world.Vines.Count == 1, "Vines never die — an emptied vine persists");
 
             var visitorWorld = new World(12, 9, 82, null);
             Snake visitor = visitorWorld.AddVisitor(new SaverRandom(52));
@@ -245,9 +251,16 @@ namespace Znake.Tests
             Ecology.Decompose(world, snake, death, 0);
             Ecology.Advance(world, World.StepSeconds, 0);
 
-            TestRunner.Near(vine.Genes[trait], incoming, 1e-9, trait + " can win the survival comparison");
-            TestRunner.Near(world.Fruits.Single().Genes[trait], incoming, 1e-9,
-                "Fruit inherits the winning " + trait + " allele");
+            // Weighted average of present (vine) and incoming (donor) alleles by size.
+            double lo = Math.Min(present, incoming);
+            double hi = Math.Max(present, incoming);
+            TestRunner.Check(vine.Genes[trait] >= lo && vine.Genes[trait] <= hi,
+                trait + " blends genes by size: expected between " + lo + " and " + hi +
+                ", got " + vine.Genes[trait]);
+            lo = Math.Min(present, incoming);
+            hi = Math.Max(present, incoming);
+            TestRunner.Check(world.Fruits.Single().Genes[trait] >= lo && world.Fruits.Single().Genes[trait] <= hi,
+                "Fruit inherits the blended " + trait + " allele");
         }
 
         private static void FruitRetryCadence()

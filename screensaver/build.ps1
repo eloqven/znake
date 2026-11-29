@@ -55,6 +55,7 @@ $controlPanelDir = Join-Path $PSScriptRoot 'controlpanel'
 if ($Test -or $Headless -or $ControlPanel) {
     $sources += Join-Path $PSScriptRoot 'gpu\SimulationProbe.cs'
     $sources += Join-Path $PSScriptRoot 'gpu\SimulationBoard.cs'
+    $sources += Join-Path $PSScriptRoot 'gpu\GpuSimulation.cs'
 }
 
 if ($Test) {

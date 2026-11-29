@@ -39,6 +39,10 @@ namespace Znake.ControlPanel
         private readonly CheckBox chkLifelongBond = new CheckBox { Text = "Lifelong family bond", AutoSize = true };
         private readonly CheckBox chkFallingDamage = new CheckBox { Text = "Falling damage", AutoSize = true };
         private readonly CheckBox chkFlashFallLanding = new CheckBox { Text = "Flash fall landing", AutoSize = true };
+        private readonly NumericUpDown nudVineShrinkRate = new NumericUpDown
+        {
+            Minimum = 0.01m, Maximum = 10m, DecimalPlaces = 2, Increment = 0.05m, Value = 1m, Width = 80
+        };
         private readonly TextBox txtOutputRoot   = new TextBox { ReadOnly = false };
         private readonly Button  btnBrowseOut    = new Button  { Text = "...", Width = 28 };
         private readonly TextBox txtCliPreview    = new TextBox { ReadOnly = true, Multiline = true, Height = 56, ScrollBars = ScrollBars.Vertical, Anchor = AnchorStyles.Left | AnchorStyles.Right };
@@ -121,6 +125,8 @@ namespace Znake.ControlPanel
             if (!resume && cfg.BrowserBerryRules != null) sb.Append(cfg.BrowserBerryRules.Arguments);
             if (!resume && cfg.FallingDamage) sb.Append(" --falling-damage");
             if (!resume && cfg.FlashFallLanding) sb.Append(" --flash-fall-landing");
+            if (cfg.VineShrinkRate > 0 && cfg.VineShrinkRate != 1.0)
+                sb.Append(" --vine-shrink-rate " + cfg.VineShrinkRate.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
             if (sourceFolder == null && !String.IsNullOrWhiteSpace(cfg.SavedSnakePath))
                 sb.Append(" --saved-snake \"" + cfg.SavedSnakePath + "\"");
             string background = sourceFolder == null ? cfg.BackgroundPath : replacementBackground;
@@ -198,6 +204,7 @@ namespace Znake.ControlPanel
             AddRow(layout, row++, "Spawn:", cmbSpawn);
             AddRow(layout, row++, "Steering:", BuildInlineRow(chkBrowserBerryAi, chkWrapEdges, chkPreferBerryColors));
             AddRow(layout, row++, "Gameplay:", BuildInlineRow(chkLifelongBond, chkFallingDamage, chkFlashFallLanding));
+            AddRow(layout, row++, "Vine shrink rate:", nudVineShrinkRate);
             AddRow(layout, row++, "Output root:", BuildInlineRow(txtOutputRoot, btnBrowseOut));
 
             var previewLabel = new Label { Text = "CLI preview:", AutoSize = true };
@@ -286,6 +293,7 @@ namespace Znake.ControlPanel
             chkLifelongBond.CheckedChanged += OnFormValueChanged;
             chkFallingDamage.CheckedChanged += OnFormValueChanged;
             chkFlashFallLanding.CheckedChanged += OnFormValueChanged;
+            nudVineShrinkRate.ValueChanged += OnFormValueChanged;
             cmbDevice.SelectedIndexChanged += OnFormValueChanged;
 
             txtBackground.TextChanged   += OnFormValueChanged;
@@ -501,6 +509,7 @@ namespace Znake.ControlPanel
                 chkLifelongBond.Checked = cfg.BrowserBerryRules != null && cfg.BrowserBerryRules.LifelongBond;
                 chkFallingDamage.Checked = cfg.FallingDamage;
                 chkFlashFallLanding.Checked = cfg.FlashFallLanding;
+                nudVineShrinkRate.Value = (decimal)cfg.VineShrinkRate;
                 UpdateBerryOptions();
                 txtOutputRoot.Text  = cfg.OutputRoot ?? "";
                 RefreshPresetList(null);
@@ -536,6 +545,7 @@ namespace Znake.ControlPanel
             } : null;
             cfg.FallingDamage = chkFallingDamage.Checked;
             cfg.FlashFallLanding = chkFlashFallLanding.Checked;
+            cfg.VineShrinkRate = (double)nudVineShrinkRate.Value;
             cfg.OutputRoot      = txtOutputRoot.Text.Trim();
         }
 

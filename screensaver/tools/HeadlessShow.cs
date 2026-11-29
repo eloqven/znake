@@ -176,6 +176,7 @@ namespace Znake.Headless
             bool secondsSet = false, castSet = false, squareSet = false, spawnSet = false;
             bool browserBerryAi = false, noWrap = false, preferBerryColors = false, lifelongBond = false;
             bool fallingDamage = false, flashFallLanding = false;
+            double vineShrinkRate = 1.0;
 
             try
             {
@@ -208,6 +209,7 @@ namespace Znake.Headless
                         case "--lifelong-bond": lifelongBond = true; break;
                         case "--falling-damage": fallingDamage = true; break;
                         case "--flash-fall-landing": flashFallLanding = true; break;
+                        case "--vine-shrink-rate": vineShrinkRate = ParseDouble(Next(args, ref index)); break;
                         case "--validate-only": validateOnly = true; break;
                         case "--probe-gpu": probeGpu = true; break;
                         case "--gpu-adapter": gpuAdapter = Next(args, ref index); break;
@@ -561,6 +563,7 @@ namespace Znake.Headless
                             } : null;
                             world.FallingDamage = fallingDamage;
                             world.FlashFallLanding = flashFallLanding;
+                            Ecology.VineShrinkRate = vineShrinkRate;
 
                             Console.WriteLine("background " + background + " " + source.Width + "x" + source.Height);
                             Console.WriteLine("grid " + grid.Width + "x" + grid.Height + " square " + square +

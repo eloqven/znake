@@ -156,6 +156,44 @@ static ChooseTargetResult ChooseTarget(GpuSnake snake, Cell head) {
     return result;
 }
 
+// ScoreSurroundings (BrowserBerryAi port): collision risk + color field scoring
+// for a destination cell against all other snakes.
+struct SurroundingsScore {
+    double collisionRisk;
+    double colorField;
+};
+
+static SurroundingsScore ScoreSurroundings(GpuSnake snake, Cell dest, uint selfIndex) {
+    SurroundingsScore score;
+    score.collisionRisk = 0.0;
+    score.colorField = 0.0;
+
+    for (uint o = 0; o < snakeCount; ++o) {
+        if (o == selfIndex) continue;
+        GpuSnake other = g_snakes[o];
+        if (other.bodyCount == 0) continue;
+
+        double difference = ColorDifference(snake.skinR, snake.skinG, snake.skinB,
+            other.skinR, other.skinG, other.skinB);
+        double risk = 0.01 + 0.99 * difference;
+        double attraction = 8 * (1 - 2 * difference);
+
+        // Color field: attraction weighted by inverse distance to other's head.
+        int distToHead = GridDist(dest.x, dest.y, (int)other.bodyX[0], (int)other.bodyY[0]);
+        score.colorField += attraction / (double)max(1, distToHead);
+
+        // Collision risk: destination overlapping an exposed body segment of another snake.
+        for (uint idx = 0; idx < other.bodyCount; ++idx) {
+            if (dest.x == (int)other.bodyX[idx] && dest.y == (int)other.bodyY[idx]) {
+                // Exposed segment: head or any body segment (parent protection deferred).
+                score.collisionRisk = max(score.collisionRisk, risk);
+            }
+        }
+    }
+
+    return score;
+}
+
 [numthreads(64, 1, 1)]
 void SimTurn(uint3 id : SV_DispatchThreadID) {
     uint s = id.x;
@@ -294,6 +332,12 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
         baseScore -= 4.0 + 2.0 * jumpHeight;
 
         if (!occupied) hasFreeDirection = true;
+
+        if (browserBerryAi != 0) {
+            SurroundingsScore ss = ScoreSurroundings(snake, dest, s);
+            baseScore -= 80.0 * ss.collisionRisk;
+            baseScore += 2.2 * ss.colorField;
+        }
 
         double flicker = 0.0; // field flicker deferred (needs previous frame)
         double score = baseScore + flicker;

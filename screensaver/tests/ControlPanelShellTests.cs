@@ -1,5 +1,7 @@
 using System;
+using System.Drawing;
 using System.IO;
+using System.Windows.Forms;
 
 namespace Znake.Tests
 {
@@ -12,6 +14,7 @@ namespace Znake.Tests
             StayOnRunCancelsCountdown();
             SingleToastFlag();
             DetectsOnlyNewerPublishedPanelBuilds();
+            UiZoomScalesFromTheOriginalLayout();
         }
 
         private static void AppSettingsRoundTrip()
@@ -24,14 +27,47 @@ namespace Znake.Tests
                 s.Setup.Cast = 42;
                 s.Theme = "light";
                 s.Save(tmpDir);
+                TestRunner.Check(File.ReadAllText(Path.Combine(tmpDir, "settings.json")).Contains("\"uiZoomPercent\":100"),
+                    "The default UI zoom is persisted at 100 percent");
 
                 var loaded = Znake.ControlPanel.AppSettings.Load(tmpDir);
                 TestRunner.Check(loaded.Setup.Cast == 42, "AppSettings round-trip: Cast");
                 TestRunner.Check(loaded.Theme == "light",  "AppSettings round-trip: Theme");
+                loaded.UiZoomPercent = 550;
+                loaded.Save(tmpDir);
+                TestRunner.Check(Znake.ControlPanel.AppSettings.Load(tmpDir).UiZoomPercent == 550, "Settings preserve 550% zoom");
+                File.WriteAllText(Path.Combine(tmpDir, "settings.json"), "{\"theme\":\"dark\"}");
+                TestRunner.Check(Znake.ControlPanel.AppSettings.Load(tmpDir).UiZoomPercent == 100, "Old settings default to 100% zoom");
+                File.WriteAllText(Path.Combine(tmpDir, "settings.json"), "{\"uiZoomPercent\":900}");
+                TestRunner.Check(Znake.ControlPanel.AppSettings.Load(tmpDir).UiZoomPercent == 550, "Saved zoom respects the maximum");
             }
             finally
             {
                 try { System.IO.Directory.Delete(tmpDir, true); } catch (Exception) { }
+            }
+        }
+
+        private static void UiZoomScalesFromTheOriginalLayout()
+        {
+            using (var surface = new Panel())
+            using (var button = new Button { Location = new Point(10, 12), Size = new Size(70, 24) })
+            {
+                surface.Controls.Add(button);
+                using (var viewport = new Znake.ControlPanel.ZoomViewport(surface, new Size(760, 480)))
+                {
+                    viewport.Size = new Size(780, 500);
+                    Rectangle original = button.Bounds;
+                    float fontSize = button.Font.Size;
+                    viewport.ApplyZoom(137);
+                    viewport.ApplyZoom(550);
+                    TestRunner.Check(button.Bounds == new Rectangle(55, 66, 385, 132), "550% scales the original control bounds");
+                    TestRunner.Near(button.Font.Size, fontSize * 5.5, 0.01, "UI zoom scales text");
+                    TestRunner.Check(viewport.AutoScroll && viewport.AutoScrollMinSize == new Size(4180, 2640),
+                        "The full zoomed surface is scrollable within the same window");
+                    viewport.ApplyZoom(100);
+                    TestRunner.Check(button.Bounds == original && button.Font.Size == fontSize,
+                        "Returning to 100% restores the layout without rounding drift");
+                }
             }
         }
 

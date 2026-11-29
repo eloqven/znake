@@ -8,7 +8,7 @@ using System.Windows.Forms;
 namespace Znake.ControlPanel
 {
     /// <summary>
-    /// 3-step studio: Setup / Run / Render step pills, History button, theme toggle.
+    /// Studio navigation for Setup, Run, Render, Settings and History.
     /// F5=Start, F6=Stop, F7=Render, F8=Play.
     /// </summary>
     internal sealed class MainForm : Form
@@ -30,6 +30,7 @@ namespace Znake.ControlPanel
         private readonly Button btnSetupPill  = new Button { Text = "1 · Setup" };
         private readonly Button btnRunPill    = new Button { Text = "2 · Run"   };
         private readonly Button btnRenderPill = new Button { Text = "3 · Render" };
+        private readonly Button btnSettings = new Button { Text = "Settings" };
         private readonly Button btnHistory    = new Button { Text = "History"   };
         private readonly Button btnTheme      = new Button { Text = "☀ Light"  };
         private readonly Button btnRestart    = new Button { Text = "Restart to update", AutoSize = true, Visible = false, Tag = "accent" };
@@ -41,8 +42,15 @@ namespace Znake.ControlPanel
         private readonly Panel pnlSetup  = new Panel { Dock = DockStyle.Fill };
         private readonly Panel pnlRun    = new Panel { Dock = DockStyle.Fill };
         private readonly Panel pnlRender = new Panel { Dock = DockStyle.Fill };
+        private readonly Panel pnlSettings = new Panel { Dock = DockStyle.Fill };
+        private readonly NumericUpDown uiZoom = new NumericUpDown
+        {
+            Minimum = AppSettings.MinUiZoomPercent, Maximum = AppSettings.MaxUiZoomPercent,
+            Increment = 25, Width = 90, AccessibleName = "UI zoom percent"
+        };
+        private ZoomViewport viewport;
 
-        private int    currentStep = 0;  // 0=setup, 1=run, 2=render
+        private int currentStep;
 
         // toast — only once per completion
         private NotifyIcon notifyIcon;
@@ -76,6 +84,7 @@ namespace Znake.ControlPanel
             WireEvents();
             ApplyTheme();
             ShowStep(0);
+            viewport.ApplyZoom(settings.UiZoomPercent);
 
             SetupNotifyIcon();
         }
@@ -86,7 +95,6 @@ namespace Znake.ControlPanel
         {
             var root = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
                 RowCount = 2,
                 ColumnCount = 1,
                 Margin = Padding.Empty,
@@ -102,12 +110,46 @@ namespace Znake.ControlPanel
             pnlSetup.Controls.Add(setupStep);    setupStep.Dock = DockStyle.Fill;
             pnlRun.Controls.Add(runStep);         runStep.Dock   = DockStyle.Fill;
             pnlRender.Controls.Add(renderStep);   renderStep.Dock = DockStyle.Fill;
+            BuildSettings();
             body.Controls.Add(pnlSetup);
             body.Controls.Add(pnlRun);
             body.Controls.Add(pnlRender);
+            body.Controls.Add(pnlSettings);
             root.Controls.Add(body, 0, 1);
 
-            Controls.Add(root);
+            viewport = new ZoomViewport(root, new Size(760, 480));
+            Controls.Add(viewport);
+        }
+
+        private void BuildSettings()
+        {
+            var layout = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, AutoSize = true,
+                WrapContents = false, Padding = new Padding(8)
+            };
+            uiZoom.Value = AppSettings.NormalizeUiZoom(settings.UiZoomPercent);
+            var apply = new Button { Text = "Apply", AutoSize = true, Tag = "accent" };
+            apply.Click += delegate
+            {
+                int previous = settings.UiZoomPercent;
+                int next = (int)uiZoom.Value;
+                if (next == previous) return;
+                settings.UiZoomPercent = next;
+                try { settings.Save(dataRoot); }
+                catch (Exception error)
+                {
+                    if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
+                    settings.UiZoomPercent = previous;
+                    MessageBox.Show(this, error.Message, "Could not save zoom", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                viewport.ApplyZoom(settings.UiZoomPercent);
+            };
+            layout.Controls.Add(new Label { Text = "UI zoom (%)", AutoSize = true });
+            layout.Controls.Add(uiZoom);
+            layout.Controls.Add(apply);
+            pnlSettings.Controls.Add(layout);
         }
 
         private Panel BuildToolbar()
@@ -120,7 +162,7 @@ namespace Znake.ControlPanel
                 WrapContents = false,
                 Padding = new Padding(2)
             };
-            foreach (var btn in new[] { btnSetupPill, btnRunPill, btnRenderPill, btnHistory })
+            foreach (var btn in new[] { btnSetupPill, btnRunPill, btnRenderPill, btnSettings, btnHistory })
             {
                 btn.Height = 28;
                 btn.FlatStyle = FlatStyle.Flat;
@@ -143,6 +185,7 @@ namespace Znake.ControlPanel
             btnSetupPill.Click  += delegate(object s, EventArgs e) { ShowStep(0); };
             btnRunPill.Click    += delegate(object s, EventArgs e) { ShowStep(1); };
             btnRenderPill.Click += delegate(object s, EventArgs e) { ShowStep(2); };
+            btnSettings.Click   += delegate(object s, EventArgs e) { ShowStep(3); };
             btnHistory.Click    += OnShowHistory;
             btnTheme.Click      += OnToggleTheme;
             btnRestart.Click    += OnRestart;
@@ -311,6 +354,8 @@ namespace Znake.ControlPanel
             pnlSetup.Visible  = step == 0;
             pnlRun.Visible    = step == 1;
             pnlRender.Visible = step == 2;
+            pnlSettings.Visible = step == 3;
+            viewport.AutoScrollPosition = Point.Empty;
             UpdatePillStyles();
         }
 
@@ -319,6 +364,7 @@ namespace Znake.ControlPanel
             SetPillActive(btnSetupPill,  currentStep == 0);
             SetPillActive(btnRunPill,    currentStep == 1);
             SetPillActive(btnRenderPill, currentStep == 2);
+            SetPillActive(btnSettings, currentStep == 3);
         }
 
         private void SetPillActive(Button btn, bool active)

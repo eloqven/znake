@@ -71,8 +71,12 @@ namespace Znake.ControlPanel
     [DataContract]
     internal sealed class AppSettings
     {
+        internal const int MinUiZoomPercent = 100;
+        internal const int MaxUiZoomPercent = 550;
+
         [DataMember(Name = "setup")] public SetupConfig Setup = SetupConfig.CreateDefault();
         [DataMember(Name = "theme")] public string Theme = "dark";
+        [DataMember(Name = "uiZoomPercent")] public int UiZoomPercent = MinUiZoomPercent;
         [DataMember(Name = "showLiveGrid")] public bool ShowLiveGrid = true;
         [DataMember(Name = "showVisionOverlay")] public bool ShowVisionOverlay = true;
         [DataMember(Name = "showStatusTail")] public bool ShowStatusTail = false;
@@ -111,7 +115,13 @@ namespace Znake.ControlPanel
             if (loaded.PlaybackSpeed <= 0) loaded.PlaybackSpeed = 1.0;
             if (String.IsNullOrWhiteSpace(loaded.EncoderMode)) loaded.EncoderMode = "auto";
             if (String.IsNullOrWhiteSpace(loaded.Theme)) loaded.Theme = "dark";
+            loaded.UiZoomPercent = NormalizeUiZoom(loaded.UiZoomPercent);
             return loaded;
+        }
+
+        internal static int NormalizeUiZoom(int percent)
+        {
+            return Math.Max(MinUiZoomPercent, Math.Min(MaxUiZoomPercent, percent));
         }
 
         public void Save(string root)

@@ -36,6 +36,7 @@ namespace Znake.ControlPanel
         [DataMember(Name = "moves")] public long Moves;
         [DataMember(Name = "population")] public int Population;
         [DataMember(Name = "cast")] public int Cast;
+        [DataMember(Name = "simulationDevice", EmitDefaultValue = false)] public string SimulationDevice;
         [DataMember(Name = "savedSnakeAlive")] public bool SavedSnakeAlive;
         [DataMember(Name = "starred")] public bool Starred;
         [DataMember(Name = "mp4Path")] public string Mp4Path;
@@ -164,6 +165,7 @@ namespace Znake.ControlPanel
                 entry.Moves = progress.Moves;
                 entry.Population = progress.Population;
                 entry.Cast = progress.Cast;
+                entry.SimulationDevice = progress.SimulationDevice;
                 entry.SavedSnakeAlive = progress.SavedSnakeAlive;
                 entry.SourceFolder = progress.SourceFolder;
                 entry.SourceTick = progress.SourceTick;

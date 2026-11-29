@@ -199,6 +199,7 @@ namespace Znake.ControlPanel
 
             setupStep.SettingsChanged += delegate(object s, EventArgs e)
             {
+                runStep.ApplySettings(settings);
                 settings.Save(dataRoot);
             };
 

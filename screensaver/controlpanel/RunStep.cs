@@ -48,6 +48,11 @@ namespace Znake.ControlPanel
         private readonly Label lblPopulation = new Label { AutoSize = true, Tag = "muted" };
         private readonly Label lblMoves      = new Label { AutoSize = true, Tag = "muted" };
         private readonly Label lblCountdown  = new Label { AutoSize = true, Tag = "warning" };
+        private readonly Label lblLaunchNotice = new Label
+        {
+            AutoSize = true, Tag = "warning",
+            Text = "GPU gameplay is unavailable. Choose CPU in Setup to start or resume."
+        };
 
         private readonly Button btnStart  = new Button { Text = "▶ Start",  Tag = "accent" };
         private readonly Button btnStop   = new Button { Text = "■ Stop",   Tag = "danger" };
@@ -83,7 +88,13 @@ namespace Znake.ControlPanel
             UpdateButtons();
         }
 
-        public void ApplySettings(AppSettings s) { settings = s; }
+        public void ApplySettings(AppSettings s)
+        {
+            settings = s;
+            UpdateButtons();
+        }
+
+        private bool CanLaunch { get { return settings.Setup.SimulationDevice != "gpu"; } }
 
         public void ApplyTheme(ThemePalette palette) { ThemePalette.Apply(this, palette); }
 
@@ -97,10 +108,9 @@ namespace Znake.ControlPanel
         private void StartRun(string folder, bool resume, ContinuationSource source, string replacement)
         {
             if (runnerProcess != null) return;
-            if (settings.Setup.SimulationDevice == "gpu")
+            if (!CanLaunch)
             {
                 CancelCountdown();
-                lblState.Text = "GPU gameplay is unavailable. Choose CPU in Setup to start or resume.";
                 return;
             }
 
@@ -115,8 +125,7 @@ namespace Znake.ControlPanel
             pendingSourceFolder = source == null ? null : source.Folder;
             pendingSourceState = machine.State;
             outputFolder = null;
-            lblGameSecs.Text = lblPopulation.Text = lblMoves.Text = "";
-            lblDevice.Text = "";
+            ClearRunStats();
             try
             {
                 outputFolder = Path.GetFullPath(folder);
@@ -181,11 +190,11 @@ namespace Znake.ControlPanel
             outputFolder = entry.Folder;
             if (entry.Status == "stopped") machine.MarkStopped();
             else machine.MarkCompleted(entry.Status == "extinct", 0);
-            lblState.Text = entry.Status == "stopped" ? "Stopped" : "Complete";
+            lblState.Text = entry.Status == "stopped" ? "Last run stopped" : "Last run complete";
             lblGameSecs.Text = "Game: " + entry.GameSeconds.ToString("0.0", CultureInfo.InvariantCulture) + "s";
             lblPopulation.Text = "Living: " + entry.Population + " · Starting cast: " + entry.Cast;
             lblMoves.Text = "Moves: " + entry.Moves;
-            lblDevice.Text = "Simulation: CPU";
+            lblDevice.Text = "Run device: " + (entry.SimulationDevice ?? "CPU");
             ShowSummaryBanner();
             UpdateButtons();
         }
@@ -455,14 +464,20 @@ namespace Znake.ControlPanel
 
         private void UpdateButtons()
         {
-            btnStart.Enabled  = machine.CanStart;
+            lblLaunchNotice.Visible = !CanLaunch && runnerProcess == null;
+            btnStart.Enabled  = CanLaunch && machine.CanStart;
             btnStop.Enabled   = machine.CanStop && !stopWait.IsRunning;
-            btnResume.Enabled = (machine.CanResume || machine.State == RunStepState.Failed) &&
+            btnResume.Enabled = CanLaunch && (machine.CanResume || machine.State == RunStepState.Failed) &&
                 outputFolder != null && File.Exists(Path.Combine(outputFolder, "world.json"));
             btnNewRun.Enabled = machine.CanNewRun;
             btnProceed.Enabled = machine.CanRender;
-            btnContinue.Enabled = machine.CanContinue && outputFolder != null && continuationIssue == null;
+            btnContinue.Enabled = CanLaunch && machine.CanContinue && outputFolder != null && continuationIssue == null;
             btnStayOnRun.Enabled = machine.CountdownActive;
+        }
+
+        private void ClearRunStats()
+        {
+            lblGameSecs.Text = lblPopulation.Text = lblMoves.Text = lblDevice.Text = "";
         }
 
         private void CancelCountdown()
@@ -491,6 +506,7 @@ namespace Znake.ControlPanel
             btnRow.Controls.Add(btnResume);
             btnRow.Controls.Add(btnNewRun);
             layout.Controls.Add(btnRow);
+            layout.Controls.Add(lblLaunchNotice);
 
             // stats row
             var statsRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
@@ -530,6 +546,10 @@ namespace Znake.ControlPanel
                 machine.ResetToIdle();
                 pnlSummary.Visible = false;
                 lblState.Text = "";
+                ClearRunStats();
+                flashPreviewTimer.Stop();
+                previewWithoutFlash = null;
+                preview.UpdateScene(null);
                 CancelCountdown();
             };
         }

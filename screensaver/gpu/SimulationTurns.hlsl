@@ -38,6 +38,8 @@ struct GpuSnake {
     uint  moves;
     uint  pendingGrowth;
     double skinR, skinG, skinB;
+    double highStressSeconds;
+    double recentStressSpike;
 };
 
 struct GpuSnakeOut {
@@ -59,6 +61,8 @@ struct GpuSnakeOut {
     double skinR, skinG, skinB;
     uint  ateFruitId;        // 0 = none; 1-based fruit index+1
     uint  ateFruit;          // 1 if this snake ate a fruit this turn
+    double highStressSeconds;
+    double recentStressSpike;
 };
 
 struct GpuCellOut {
@@ -125,15 +129,50 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     o.moves = snake.moves;
     o.pendingGrowth = snake.pendingGrowth;
     o.skinR = snake.skinR; o.skinG = snake.skinG; o.skinB = snake.skinB;
+    o.highStressSeconds = snake.highStressSeconds;
+    o.recentStressSpike = snake.recentStressSpike;
     o.ateFruitId = 0u;
     o.ateFruit = 0u;
 
     ZnakeRng rng = ZnakeRngCreate(randomState + s * 7919u + 1u); // per-snake stream
 
-    // ---- Steering (ChooseHeading port) ----
     Cell head = { (int)snake.bodyX[0], (int)snake.bodyY[0] };
     int heading = (int)snake.heading;
     int opposite = (int)((heading + 2u) % 4u);
+
+    // ---- Stress-jerk steering (TryStressJerk port) ----
+    // Chronic stress builds a jerk signal; when it fires, the snake makes a sharp
+    // turn (or just refreshes sprint) instead of normal steering.
+    int stressJerkHeading = -1;
+    double chronic = ZnakeUnit((snake.highStressSeconds - 2.0) / (12.0 - 2.0));
+    double signal = 2.0 * chronic + 4.0 * snake.recentStressSpike;
+    if (signal > 0.0) {
+        double rate = snake.genes[36]; // Gene.StressJerk
+        if (rate > 0.0 && ZnakeRngNext(rng) < ZnakeUnit(rate * signal)) {
+            if (snake.sprintRemaining > 0.0 || ZnakeRngNext(rng) >= 0.5) {
+                int firstTurn = ZnakeRngNext(rng) < 0.5 ? -1 : 1;
+                for (int choice = 0; choice < 2; choice++) {
+                    int turn = choice == 0 ? firstTurn : -firstTurn;
+                    int hj = (int)(((uint)(heading + turn + 4)) % 4u);
+                    Cell dj = CellDirections[hj];
+                    Cell dc = { head.x + dj.x, head.y + dj.y };
+                    if (dc.x >= 0 && dc.x < (int)width && dc.y >= 0 && dc.y < (int)height) {
+                        uint dci = (uint)(dc.y * (int)width + dc.x);
+                        GpuCell dcell = g_cells[dci];
+                        if (dcell.segmentCount == 0u) {
+                            stressJerkHeading = hj;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (stressJerkHeading < 0 && snake.sprintRemaining <= 0.0) {
+                snake.sprintRemaining = 0.25 + 2.6 * ZnakeGeneExpress(snake.genes[19], night, snake.genes[4], true);
+            }
+        }
+    }
+
+    // ---- Steering (ChooseHeading port) ----
 
     // Nearest fruit within vision radius.
     double visionRadius = snake.genes[37]; // Gene.VisionRadius
@@ -166,7 +205,7 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
         if (!inside) continue;
 
         // Occupancy: cell already has a segment -> skip (ordered resolution deferred to host).
-        uint ci = (uint)(dest.y * width + dest.x);
+        uint ci = (uint)(dest.y * (int)width + dest.x);
         GpuCell cell = g_cells[ci];
         bool occupied = (cell.segmentCount > 0u);
         if (occupied) continue;
@@ -175,7 +214,7 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
 
         // Color distance to destination cell.
         double color = 0.46;
-        int idx = (dest.y * width + dest.x) * 3;
+        int idx = (dest.y * (int)width + dest.x) * 3;
         if (idx >= 0 && idx + 2 < (int)(cellCount * 3)) {
             double fr = g_fieldRaw[idx];
             double fg = g_fieldRaw[idx + 1];
@@ -220,7 +259,12 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
     }
 
     // ---- Movement ----
-    int nextHeading = (selected >= 0) ? selected : heading;
+    int nextHeading;
+    if (stressJerkHeading >= 0) {
+        nextHeading = stressJerkHeading;
+    } else {
+        nextHeading = (selected >= 0) ? selected : heading;
+    }
     Cell step = CellDirections[nextHeading];
     Cell dest = { head.x + step.x, head.y + step.y };
     bool ok = (dest.x >= 0 && dest.x < (int)width && dest.y >= 0 && dest.y < (int)height);
@@ -256,12 +300,14 @@ void SimTurn(uint3 id : SV_DispatchThreadID) {
         o.ateFruitId = 0u; o.ateFruit = 0u;
     }
 
+    o.sprintRemaining = snake.sprintRemaining;
+
     g_snakeOut[s] = o;
 
     // Cell output for the head cell.
     if (ok) {
         GpuCellOut co;
-        co.cellIndex = (uint)(dest.y * width + dest.x);
+        co.cellIndex = (uint)(dest.y * (int)width + dest.x);
         co.occupantSnakeId = s + 1u;
         co.layerOrderLow = 1u; co.layerOrderHigh = 0u;
         co.segmentCount = 1u;

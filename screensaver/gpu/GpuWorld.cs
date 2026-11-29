@@ -26,6 +26,8 @@ namespace Znake.Gpu
         public uint moves;
         public uint pendingGrowth;
         public double skinR, skinG, skinB;
+        public double highStressSeconds;
+        public double recentStressSpike;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -52,6 +54,8 @@ namespace Znake.Gpu
         public fixed uint bodyY[64];
         public int heading;
         public uint bodyCount;
+        public double highStressSeconds;
+        public double recentStressSpike;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -114,6 +118,8 @@ namespace Znake.Gpu
                 g.skinR = snake.Skin.R;
                 g.skinG = snake.Skin.G;
                 g.skinB = snake.Skin.B;
+                g.highStressSeconds = snake.HighStressSeconds;
+                g.recentStressSpike = snake.RecentStressSpike;
                 arr[s] = g;
             }
             return StructArrayToBytes(arr);
@@ -210,6 +216,8 @@ namespace Znake.Gpu
                 snake.Moves = (int)o.moves;
                 snake.PendingGrowth = (int)o.pendingGrowth;
                 snake.Heading = o.heading;
+                snake.HighStressSeconds = o.highStressSeconds;
+                snake.RecentStressSpike = o.recentStressSpike;
                 var body = new List<Cell>();
                 for (int b = 0; b < o.bodyCount && b < MaxBody; ++b)
                     body.Add(new Cell((int)o.bodyX[b], (int)o.bodyY[b]));

@@ -125,7 +125,7 @@ namespace Znake
                 long moves = snake.Moves;
                 snake.Advance(Field, night, seconds, random,
                     point => Stamp(snake, point, night, random),
-                    point => Arrive(snake, point, random, night), habitat, steering);
+                    point => Arrive(snake, point, night), habitat, steering);
                 if (ShowActive) ShowMoves += snake.Moves - moves;
                 if (steering == null || !steering.Paused) LayEgg(snake);
 
@@ -160,7 +160,7 @@ namespace Znake
             long moves = snake.Moves;
             snake.Advance(Field, night, StepSeconds, random,
                 point => Stamp(snake, point, night, random),
-                point => Arrive(snake, point, random, night), this, control);
+                point => Arrive(snake, point, night), this, control);
             if (ShowActive) ShowMoves += snake.Moves - moves;
             LayEgg(snake);
             RandomState = random.State;
@@ -354,9 +354,9 @@ namespace Znake
             throw new InvalidOperationException("The show cannot find another distinct entry position.");
         }
 
-        private void Arrive(Snake snake, Cell point, SaverRandom random, double night)
+        private void Arrive(Snake snake, Cell point, double night)
         {
-            EatFruit(snake, point, random, night);
+            Ecology.Eat(this, snake, point, night);
             Egg egg;
             if (Eggs != null && Eggs.TryGetValue(snake.Id, out egg) && EggReady(egg) && point.Equals(egg.Position))
                 Hatch(snake.Id, egg, snake.Heading);
@@ -484,13 +484,6 @@ namespace Znake
             PlaceInitialLayers(baby);
             Snakes.Add(baby);
             Eggs.Remove(parentId);
-        }
-
-        private void EatFruit(Snake snake, Cell point, SaverRandom random, double night)
-        {
-            if (!Ecology.Eat(this, snake, point, night) || WidgetSquare == 0 ||
-                snake.LastFruitWasAnti || random.Next() >= 0.001) return;
-            snake.Genes[Gene.SelfFeeding] = Numbers.Finite(snake.Genes[Gene.SelfFeeding] + random.Between(-0.0002, 0.0002));
         }
 
         internal void SampleField(ColorGrid desktop, double night)
@@ -775,23 +768,20 @@ namespace Znake
             return snake;
         }
 
-        internal Cell? FindVisibleFruit(Cell head, double radius, Snake observer = null, bool repel = false)
+        internal Cell? FindVisibleFruit(Cell head, double radius, Snake observer, bool repel = false)
         {
-            if (radius <= 0) return null;
+            if (radius <= 0 || observer.Sensitivity == ColorChannels.None) return null;
             double nearest = Double.PositiveInfinity;
             Cell? result = null;
             foreach (Fruit fruit in Fruits)
             {
-                bool repellent = observer != null && fruit.Antifruit &&
-                    LightResponse.Sense(observer.Skin, fruit.Tone.SensitiveChannels(observer.Skin, observer.Sensitivity)).Feed == 0;
-                if (repellent != repel) continue;
                 Cell point = fruit.Position;
                 int distance = FoodDistance(head, point);
-                if (distance < nearest && (radius >= 100 || distance <= radius))
-                {
-                    nearest = distance;
-                    result = point;
-                }
+                if (distance >= nearest || (radius < 100 && distance > radius)) continue;
+                bool repellent = !observer.MatchesFruitColor(fruit.Tone);
+                if (repellent != repel) continue;
+                nearest = distance;
+                result = point;
             }
             return result;
         }

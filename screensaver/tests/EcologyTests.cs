@@ -30,12 +30,15 @@ namespace Znake.Tests
             Fruit first = world.Fruits.Single();
             TestRunner.Near(first.Genes[Gene.ColorDrift], 0.8, 1e-9, "Fruit retains the producing genome");
             Snake eater = world.Snakes.Single();
+            eater.Skin = first.Tone;
             eater.Genes[Gene.ColorDrift] = 0;
             double energy = eater.Energy;
             Ecology.Eat(world, eater, first.Position);
             Ecology.Eat(world, eater, first.Position);
-            TestRunner.Near(eater.Energy, energy + 0.15, 1e-9, "Fruit gives the smaller energy dose once");
-            TestRunner.Check(eater.Genes[Gene.ColorDrift] > 0 && world.Fruits.Count == 0, "Fruit transfers donor traits");
+            TestRunner.Near(eater.Energy, energy + 3 * 0.72 * World.StepSeconds, 1e-9,
+                "Matching fruit gives three fresh squares of energy once");
+            TestRunner.Check(eater.Genes[Gene.ColorDrift] == 0 && world.Fruits.Count == 0,
+                "Eating fruit removes it without transferring donor traits");
 
             vine.NextFruitIn = 100;
             var location = new Cell(6, 5);

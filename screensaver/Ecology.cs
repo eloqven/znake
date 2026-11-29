@@ -115,17 +115,14 @@ namespace Znake
             if (index < 0) return false;
             Fruit meal = world.Fruits[index];
             world.Fruits.RemoveAt(index);
-            double direction = meal.Antifruit ? -1 : 1;
-            snake.Energy = Math.Max(0, Numbers.Finite(snake.Energy + direction * 0.15));
-            double capacity = snake.Capacity(night);
-            snake.Stress = Math.Max(0, Math.Min(capacity, snake.Stress - direction * 0.08 * capacity));
+            if (snake.Sensitivity == ColorChannels.None) return true;
+            bool poisonous = !snake.MatchesFruitColor(meal.Tone);
+            snake.SampleFruit(meal.Tone, poisonous, night, world.WidgetSquare != 0);
             if (world.WidgetSquare != 0)
             {
                 snake.LastFruitTick = world.Ticks;
-                snake.LastFruitWasAnti = meal.Antifruit;
-                snake.ApplyFruitTimer(night, meal.Antifruit);
+                snake.LastFruitWasPoisonous = poisonous;
             }
-            snake.AbsorbFruit(meal.Genes, night, meal.Antifruit);
             return true;
         }
 

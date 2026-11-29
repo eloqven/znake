@@ -94,9 +94,8 @@ namespace Znake
             latitude.Text = Present(settings.Latitude);
             longitude.Text = Present(settings.Longitude);
             var overrides = settings.BirthOverrides();
-            for (int index = 0; index < (int)Gene.Count; index++)
+            foreach (Gene gene in Genome.EditableGenes)
             {
-                Gene gene = (Gene)index;
                 double value;
                 genes.Rows.Add(gene.ToString(), overrides.TryGetValue(gene, out value) ? Present(value) : "");
             }

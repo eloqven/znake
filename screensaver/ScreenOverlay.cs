@@ -526,7 +526,7 @@ namespace Znake
                             Rectangle mark = Tile(fruit.Position, CellSize, GridOffset);
                             int inset = CellSize * 7 / SquareSize;
                             mark.Inflate(-inset, -inset);
-                            using (var brush = new SolidBrush(Rgb.Mix(fruit.Tone, Rgb.FromBytes(237, 204, 88), 0.3).ToColor(0.55)))
+                            using (var brush = new SolidBrush(fruit.Tone.ToColor(1)))
                                 graphics.FillEllipse(brush, mark);
                         }
                     }
@@ -538,12 +538,12 @@ namespace Znake
                     {
                         if (!snake.LastFruitTick.HasValue || !world.Contains(snake.Body[0])) continue;
                         long age = world.Ticks - snake.LastFruitTick.Value;
-                        if (age < 0 || (age >= 12 && snake.FruitPower == 1)) continue;
+                        if (age < 0 || age >= 12) continue;
                         Rectangle halo = Tile(snake.Body[0], CellSize, GridOffset);
                         int expand = 2 + (int)Math.Min(11, age) / 3;
                         halo.Inflate(expand, expand);
-                        pulse.Color = Color.FromArgb(age >= 12 ? 110 : (int)(240 * (1 - age / 12.0)),
-                            snake.LastFruitWasAnti ? Color.FromArgb(240, 114, 174) : Color.FromArgb(177, 249, 147));
+                        pulse.Color = Color.FromArgb((int)(240 * (1 - age / 12.0)),
+                            snake.LastFruitWasPoisonous ? Color.FromArgb(240, 114, 174) : Color.FromArgb(177, 249, 147));
                         graphics.DrawEllipse(pulse, halo);
                     }
 

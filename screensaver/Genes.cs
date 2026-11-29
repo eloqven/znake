@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.Serialization;
 
 namespace Znake
@@ -20,14 +21,12 @@ namespace Znake
     internal sealed class Genome
     {
         [DataMember] public double[] Values = new double[(int)Gene.Count];
-        [DataMember(EmitDefaultValue = false)] private bool stackedBerries = true;
+        internal static readonly Gene[] EditableGenes = Enumerable.Range(0, (int)Gene.Count)
+            .Select(index => (Gene)index).Where(gene => gene != Gene.FruitInheritance && gene != Gene.FruitSurge).ToArray();
 
         [OnDeserialized]
         private void RestoreNewGenes(StreamingContext context)
         {
-            if (!stackedBerries && Values != null && Values.Length > (int)Gene.FruitSurge &&
-                Math.Abs(this[Gene.FruitSurge] - 3) < 1e-9) this[Gene.FruitSurge] = 55;
-            stackedBerries = true;
             if (Values == null || Values.Length < (int)Gene.SelfFeeding || Values.Length >= (int)Gene.Count)
                 return;
             int originalLength = Values.Length;
@@ -43,8 +42,6 @@ namespace Znake
             if (firstMissing <= (int)Gene.BirthColorGradient) this[Gene.BirthColorGradient] = 0.45;
             if (firstMissing <= (int)Gene.SquareRecovery) this[Gene.VisionRadius] = 5;
             if (firstMissing <= (int)Gene.LengthComfort) this[Gene.LengthComfort] = 0.08;
-            if (firstMissing <= (int)Gene.FruitInheritance) this[Gene.FruitInheritance] = 0.14;
-            if (firstMissing <= (int)Gene.FruitSurge) this[Gene.FruitSurge] = 55;
             if (firstMissing <= (int)Gene.MissedMoveStress) this[Gene.MissedMoveStress] = 0.20;
             if (firstMissing <= (int)Gene.StressJerk) this[Gene.StressJerk] = 0.015;
             if (firstMissing <= (int)Gene.MovementDrive) this[Gene.MovementDrive] = 0.25;
@@ -133,13 +130,6 @@ namespace Znake
             double value = (this[gene] + adjustment) * factor;
             return Math.Max(gene == Gene.SquareRecovery ? -Numbers.ArithmeticHeadroom : 0,
                 Math.Min(Numbers.ArithmeticHeadroom, value));
-        }
-
-        public void BlendFrom(Genome donor, double share, bool mirrored = false)
-        {
-            for (int index = 0; index < Values.Length; index++)
-                Values[index] = Numbers.Finite(Values[index] * (1 - share) +
-                    (mirrored ? -donor.Values[index] : donor.Values[index]) * share);
         }
 
         internal void MutateSplit(SaverRandom random, double night)

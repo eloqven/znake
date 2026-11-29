@@ -63,6 +63,11 @@ namespace Znake
 
         private static int Byte(double value) { return (int)Math.Round(Numbers.Unit(value) * 255); }
 
+        internal bool HasSameBytes(Rgb other)
+        {
+            return Byte(R) == Byte(other.R) && Byte(G) == Byte(other.G) && Byte(B) == Byte(other.B);
+        }
+
         public static double Distance(Rgb first, Rgb second)
         {
             Rgb a = first.Oklab();
@@ -231,6 +236,9 @@ namespace Znake
     {
         public double Feed;
         public double Pressure;
+
+        public double Energy(double seconds) { return 0.72 * Feed * seconds; }
+        public double Calm(double seconds) { return 0.52 * Feed * seconds; }
 
         public static LightResponse Sense(Rgb skin, Rgb environment)
         {

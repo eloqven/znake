@@ -211,10 +211,6 @@ namespace Znake
                 snake.Moves < 0 || snake.ConsecutiveMissedMoves < 0 ||
                 !(snake.HighStressSeconds >= 0 && snake.HighStressSeconds <= Snake.ChronicStressLimit) ||
                 !(snake.RecentStressSpike >= 0 && snake.RecentStressSpike <= 1) ||
-                (snake.FruitPowerUntil != null && snake.FruitPowerUntil.Any(expiry => expiry <= snake.Moves)) ||
-                (snake.FruitVisionUntil != null && snake.FruitVisionUntil.Any(expiry => expiry <= snake.Moves)) ||
-                (snake.AntiPowerUntil != null && snake.AntiPowerUntil.Any(expiry => expiry <= snake.Moves)) ||
-                (snake.AntiVisionUntil != null && snake.AntiVisionUntil.Any(expiry => expiry <= snake.Moves)) ||
                 (world.NextLayerOrder > 0 && (snake.LayerOrder == null ||
                     snake.LayerOrder.Count != snake.Body.Count ||
                     snake.LayerOrder.Any(order => order <= 0 || order >= world.NextLayerOrder))) ||

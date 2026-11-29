@@ -27,8 +27,7 @@ namespace Znake.Tests
             {
                 var world = new World(12, 8, 21, null, 12);
                 world.StartShow(2, true, true);
-                world.Snakes[0].Genes[Gene.VisionRadius] = 5;
-                world.Snakes[0].ApplyFruitTimer(0, false);
+                world.Snakes[0].Genes[Gene.VisionRadius] = 240;
                 world.Snakes[1].Genes[Gene.VisionRadius] = 0;
 
                 using (ShowLog log = ShowLog.Open(folder, 1))
@@ -41,7 +40,7 @@ namespace Znake.Tests
                 TestRunner.Check(lines.Length == 2, "Snapshot log has start and snapshot lines");
                 string snap = lines[1];
                 TestRunner.Check(snap.Contains("\"night\":0.5"), "Snapshot records night context");
-                TestRunner.Check(snap.Contains("\"visionRadius\":5.2") && snap.Contains("\"visionRadius\":0"),
+                TestRunner.Check(snap.Contains("\"visionRadius\":100") && snap.Contains("\"visionRadius\":0"),
                     "Snapshot records effective visionRadius including 0 disable case");
             }
             finally

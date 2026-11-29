@@ -34,6 +34,7 @@ namespace Znake
         private int hoveredGene = -1;
         private long inspectedId;
         private bool sliderPending;
+        private Gene SelectedGene { get { return Genome.EditableGenes[genes.SelectedIndex]; } }
         protected override bool ShowWithoutActivation { get { return true; } }
 
         public GenePanel(ScreenOverlay overlay, SpeciesLibrary species)
@@ -85,12 +86,15 @@ namespace Znake
                 BackColor = Raised, ForeColor = Ink,
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
             };
-            for (int index = 0; index < (int)Gene.Count; index++)
-                genes.Items.Add(LabelFor((Gene)index));
+            foreach (Gene gene in Genome.EditableGenes) genes.Items.Add(LabelFor(gene));
             genes.DrawItem += DrawGene;
             genes.SelectedIndexChanged += delegate { ReadSelection(); };
             BindFineTune(genes);
-            genes.MouseMove += delegate(object sender, MouseEventArgs args) { Hover(genes, genes.IndexFromPoint(args.Location)); };
+            genes.MouseMove += delegate(object sender, MouseEventArgs args)
+            {
+                int row = genes.IndexFromPoint(args.Location);
+                Hover(genes, row < 0 ? -1 : (int)Genome.EditableGenes[row]);
+            };
             genes.MouseLeave += delegate { Hover(genes, -1); };
             live.CheckedChanged += delegate
             {
@@ -123,7 +127,7 @@ namespace Znake
             {
                 if (genes.SelectedIndex < 0) return;
                 sliderPending = true;
-                value.Text = (slider.Value / SliderScale((Gene)genes.SelectedIndex)).ToString("G17", CultureInfo.InvariantCulture);
+                value.Text = (slider.Value / SliderScale(SelectedGene)).ToString("G17", CultureInfo.InvariantCulture);
                 if ((Control.MouseButtons & MouseButtons.Left) == 0) CommitSlider();
             };
             slider.MouseUp += delegate { CommitSlider(); };
@@ -195,7 +199,7 @@ namespace Znake
             saveSpecies.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             saveSpecies.Click += delegate { SaveSpecies(); };
             Controls.Add(saveSpecies);
-            genes.SelectedIndex = (int)Gene.Speed;
+            genes.SelectedIndex = Array.IndexOf(Genome.EditableGenes, Gene.Speed);
 
             Rectangle work = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(Math.Max(work.Left, work.Right - Width - 16), work.Top + 16);
@@ -273,9 +277,7 @@ namespace Znake
                 case Gene.BirthColorGradient: return "Controls how sharply the birth-color reward falls off for nearby colors.";
                 case Gene.VisionRadius: return "Sees fruit in all directions. 0 disables food sight, 5 sees five squares, and 100 sees the whole arena.";
                 case Gene.LengthComfort: return "Controls extra energy drain and stress away from the preferred body length.";
-                case Gene.FruitInheritance: return "One fifth of the expressed value is the share of donor genes blended in per bite.";
                 case Gene.SquareRecovery: return "Positive values speed up worn squares recovering. Negative values slow them down.";
-                case Gene.FruitSurge: return "Each bite uses a quarter of this move count. Every net stack changes power and vision by 4%, capped at 10% either way. Vision lasts at least two moves.";
                 case Gene.MissedMoveStress: return "Stress per missed move. The first four misses are faint. The fifth adds the full base, then the cost climbs with the streak. The parked color scales it. Moving resets the streak.";
                 case Gene.StressJerk: return "Chance of an automatic random turn or sprint. Recent stress spikes and time spent at high stress raise the chance.";
                 case Gene.MovementDrive: return "Minimum autonomous move attempts per game second. 25% gives one, and 100% gives four. An active drive can reverse into a free square at a dead end.";
@@ -290,7 +292,7 @@ namespace Znake
         {
             if (args.Index < 0) return;
             Snake snake = overlay.InspectedSnake;
-            Gene gene = (Gene)args.Index;
+            Gene gene = Genome.EditableGenes[args.Index];
             bool selected = (args.State & DrawItemState.Selected) != 0;
             Color fill = selected ? Color.FromArgb(46, 65, 62) : Raised;
             using (var brush = new SolidBrush(fill))
@@ -316,12 +318,12 @@ namespace Znake
             Snake snake = overlay.InspectedSnake;
             inspectedId = snake == null ? 0 : snake.Id;
             value.Text = inspectedId == 0 || genes.SelectedIndex < 0 ? "" :
-                snake.Genes[(Gene)genes.SelectedIndex].ToString("G17", CultureInfo.InvariantCulture);
+                snake.Genes[SelectedGene].ToString("G17", CultureInfo.InvariantCulture);
             value.Modified = false;
             sliderPending = false;
             if (genes.SelectedIndex >= 0 && snake != null)
             {
-                Gene gene = (Gene)genes.SelectedIndex;
+                Gene gene = SelectedGene;
                 slider.Minimum = -10000;
                 slider.Maximum = 10000;
                 slider.Value = (int)Math.Round(Math.Max(slider.Minimum,
@@ -335,7 +337,7 @@ namespace Znake
         private void ApplyValue()
         {
             if (genes.SelectedIndex < 0) return;
-            Gene gene = (Gene)genes.SelectedIndex;
+            Gene gene = SelectedGene;
             string input = gene == Gene.VisionRadius ? value.Text.Trim().TrimEnd('%') : value.Text;
             double number;
             if ((!Double.TryParse(input, NumberStyles.Float, CultureInfo.InvariantCulture, out number) &&
@@ -367,7 +369,7 @@ namespace Znake
         {
             if (!sliderPending || genes.SelectedIndex < 0) return;
             sliderPending = false;
-            Gene gene = (Gene)genes.SelectedIndex;
+            Gene gene = SelectedGene;
             SaveEdit(gene, slider.Value / SliderScale(gene));
         }
 
@@ -403,7 +405,7 @@ namespace Znake
                     return;
                 }
             }
-            Gene gene = (Gene)genes.SelectedIndex;
+            Gene gene = SelectedGene;
             SaveEdit(gene, Genome.Nudge(gene, snake.Genes[gene], direction * points), custom ? (double?)points : null);
         }
 
@@ -437,7 +439,7 @@ namespace Znake
                 ReadSelection();
                 return;
             }
-            Gene gene = (Gene)genes.SelectedIndex;
+            Gene gene = SelectedGene;
             string sensitivity = snake.Sensitivity == ColorChannels.All ? "" : " / " + snake.Sensitivity;
             snakeLabel.Text = (snake.IsResident ? "Resident " : "Snake ") + snake.Id + sensitivity;
             moon.Value = (int)Math.Round(100 * overlay.Night);
@@ -464,7 +466,7 @@ namespace Znake
         {
             diagramNodes.Clear();
             if (genes.SelectedIndex < 0) return;
-            Gene selected = (Gene)genes.SelectedIndex;
+            Gene selected = SelectedGene;
             Snake snake = overlay.InspectedSnake;
             if (selected == Gene.Sprint || selected == Gene.SprintFrequency ||
                 selected == Gene.SprintDuration || selected == Gene.SprintCost)
@@ -560,8 +562,6 @@ namespace Znake
                     output = "Learned change"; return new[] { Gene.Learning, Gene.LearningOffset };
                 case Gene.NightBoost:
                     output = "Phase boost"; return new[] { Gene.NightBoost, Gene.Imprint, Gene.SelfFeeding };
-                case Gene.FruitInheritance:
-                    output = "Donor influence"; return new[] { Gene.FruitInheritance, Gene.NightBoost };
                 case Gene.MissedMoveStress:
                     output = "Stress per miss"; return new[] { Gene.MissedMoveStress, Gene.NightBoost, Gene.BirthColorFeed };
                 case Gene.StressJerk:

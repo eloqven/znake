@@ -38,9 +38,6 @@ namespace Znake
             if (Learned != null && Learned.Length >= (int)Gene.SelfFeeding && Learned.Length < (int)Gene.Count)
                 Array.Resize(ref Learned, (int)Gene.Count);
             if (!BirthColor.HasValue) BirthColor = IsResident ? Rgb.StartingGreen : Skin;
-            if (FruitPowerUntil == null && previousFruitSurgeUntil > Moves)
-                FruitPowerUntil = new List<long> { previousFruitSurgeUntil };
-            previousFruitSurgeUntil = 0;
         }
         [DataMember] public List<Cell> Body;
         [DataMember(EmitDefaultValue = false)] public List<long> LayerOrder;
@@ -76,13 +73,8 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public double HighStressSeconds;
         [DataMember(EmitDefaultValue = false)] public double RecentStressSpike;
         [DataMember(EmitDefaultValue = false)] public long? LastFruitTick;
-        [DataMember(EmitDefaultValue = false)] public bool LastFruitWasAnti;
+        [DataMember(Name = "LastFruitWasAnti", EmitDefaultValue = false)] public bool LastFruitWasPoisonous;
         [DataMember(EmitDefaultValue = false)] public long Moves;
-        [DataMember(Name = "FruitSurgeUntil", EmitDefaultValue = false)] private long previousFruitSurgeUntil;
-        [DataMember(EmitDefaultValue = false)] public List<long> FruitPowerUntil;
-        [DataMember(EmitDefaultValue = false)] public List<long> FruitVisionUntil;
-        [DataMember(EmitDefaultValue = false)] public List<long> AntiPowerUntil;
-        [DataMember(EmitDefaultValue = false)] public List<long> AntiVisionUntil;
         [DataMember(EmitDefaultValue = false)] public string AgentToken;
         [DataMember(EmitDefaultValue = false)] public string LastAgentMove;
         [DataMember] public Affect Mood = Affect.Calm;
@@ -133,18 +125,14 @@ namespace Znake
 
         internal double EffectiveGene(Gene gene, double night)
         {
-            if (gene == Gene.VisionRadius)
-            {
-                double radius = Math.Max(0, Genes[gene]);
-                return radius == 0 ? 0 : Math.Min(100, radius * FruitMultiplier(FruitVisionUntil, AntiVisionUntil));
-            }
+            if (gene == Gene.VisionRadius) return Math.Max(0, Math.Min(100, Genes[gene]));
             return HasNightBoost(gene) ? Genes.Express(gene, Learned[(int)gene], night) : Genes[gene];
         }
 
         private static bool HasNightBoost(Gene gene)
         {
             return gene > Gene.Length13 && gene != Gene.LearningOffset && gene != Gene.NightBoost &&
-                gene != Gene.VisionRadius && gene != Gene.FruitSurge && gene != Gene.MovementDrive &&
+                gene != Gene.VisionRadius && gene != Gene.MovementDrive &&
                 gene != Gene.TailGrowthWindow && gene != Gene.MovementCostMultiplier;
         }
 
@@ -223,49 +211,27 @@ namespace Znake
 
         public double ImprintWeight(double night) { return Numbers.Unit(0.015 + 0.027 * Express(Gene.Imprint, night)); }
 
-        internal double FruitPower
+        internal bool MatchesFruitColor(Rgb tone)
         {
-            get { return FruitMultiplier(FruitPowerUntil, AntiPowerUntil); }
+            return tone.SensitiveChannels(Skin, Sensitivity).HasSameBytes(Skin);
         }
 
-        private static double FruitMultiplier(List<long> positive, List<long> negative)
+        internal void SampleFruit(Rgb tone, bool poisonous, double night, bool homeAffinity)
         {
-            int stacks = (positive == null ? 0 : positive.Count) - (negative == null ? 0 : negative.Count);
-            return Math.Max(0.90, Math.Min(1.10, 1 + 0.04 * stacks));
-        }
-
-        internal void ApplyFruitTimer(double night, bool mirrored)
-        {
-            int moves = (int)Math.Max(0, Math.Min(Int32.MaxValue, Math.Round(0.25 * Express(Gene.FruitSurge, night))));
-            if (mirrored)
+            Rgb sensed = poisonous ? tone.SensitiveChannels(Skin, Sensitivity) : Skin;
+            LightResponse response = LightResponse.Sense(Skin, sensed);
+            if (poisonous)
             {
-                if (moves > 0) AddTimer(ref AntiPowerUntil, Moves + moves);
-                AddTimer(ref AntiVisionUntil, Moves + Math.Max(2, moves));
+                response.Feed = 0;
+                response.Pressure = Math.Max(1.0 / 255, response.Pressure);
             }
-            else
-            {
-                if (moves > 0) AddTimer(ref FruitPowerUntil, Moves + moves);
-                AddTimer(ref FruitVisionUntil, Moves + Math.Max(2, moves));
-            }
-            if (moves > 0) ActivateGene(Gene.FruitSurge);
-        }
+            else if (homeAffinity)
+                ApplyBirthAffinity(sensed, Sensitivity, night, ref response);
 
-        private static void AddTimer(ref List<long> timers, long expiry)
-        {
-            if (timers == null) timers = new List<long>();
-            timers.Add(expiry);
-        }
-
-        internal void AbsorbFruit(Genome donor, double night, bool mirrored = false)
-        {
-            double share = 0.20 * Numbers.Unit(Express(Gene.FruitInheritance, night));
-            if (share == 0)
-            {
-                InhibitGene(Gene.FruitInheritance);
-                return;
-            }
-            Genes.BlendFrom(donor, share, mirrored);
-            ActivateGene(Gene.FruitInheritance);
+            double seconds = (poisonous ? 1 : 3) * World.StepSeconds;
+            Energy = Numbers.Finite(Energy + response.Energy(seconds));
+            double pressure = StressFromLight(response, night, seconds);
+            Stress = Math.Max(0, Math.Min(Capacity(night), Stress + pressure - response.Calm(seconds)));
         }
 
         private double LengthLoad(int length, double night, bool track)
@@ -336,17 +302,15 @@ namespace Znake
                 if (strength > 0) habitat.ConsumeSquares(Body, Express(Gene.SquareRecovery, night));
             }
             double lengthLoad = habitat == null || paused ? 0 : LengthLoad(Body.Count, night, true) * seconds;
-            Energy = Math.Max(0, Numbers.Finite(Energy + 0.72 * response.Feed * seconds * FruitPower -
+            Energy = Math.Max(0, Numbers.Finite(Energy + response.Energy(seconds) -
                 exposure.ManeuverCost - lengthLoad));
             if (exposure.SampledColor)
                 Assimilation += (Numbers.Unit(response.Feed) - Assimilation) * (1 - Math.Exp(-seconds / 12));
 
-            double stressFromLight = exposure.SampledColor
-                ? response.Pressure * (0.16 + 0.95 * Express(Gene.StressBuildup, night)) * seconds / FruitPower : 0;
-            if (stressFromLight > 0) ActivateGene(Gene.StressBuildup);
+            double stressFromLight = exposure.SampledColor ? StressFromLight(response, night, seconds) : 0;
             double stressFromSprint = SprintCost(night) * sprintTime;
             double capacity = Capacity(night);
-            double calm = response.Feed * 0.52 * seconds;
+            double calm = response.Calm(seconds);
             Stress = Math.Max(0, Math.Min(capacity, Stress + stressFromLight + stressFromSprint +
                 exposure.ManeuverCost + exposure.MissedStress + lengthLoad - calm));
             CheckTailGrowthBand(night, capacity);
@@ -391,6 +355,13 @@ namespace Znake
                     Numbers.Unit(Stress / capacity) * (1 - retention));
                 if (retention > 0) ActivateGene(Gene.StressSmoothing);
             }
+        }
+
+        private double StressFromLight(LightResponse response, double night, double seconds)
+        {
+            double stress = response.Pressure * (0.16 + 0.95 * Express(Gene.StressBuildup, night)) * seconds;
+            if (stress > 0) ActivateGene(Gene.StressBuildup);
+            return stress;
         }
 
         private void TrackStress(double before, double after, double seconds)
@@ -511,11 +482,11 @@ namespace Znake
             bool paused = manual != null && manual.Paused;
             LightResponse? initialLight = null;
             int missed = 0;
-            double cruise = Math.Min(50, (1.15 + 3.6 * Express(Gene.Speed, night)) * FruitPower);
+            double cruise = Math.Min(50, 1.15 + 3.6 * Express(Gene.Speed, night));
             double variation = random.Between(-1, 1) * Express(Gene.SpeedVariability, night) * stressFraction;
             double target = cruise * Math.Max(0.28, 1 + variation) + burstFraction * (2.8 + cruise);
             double acceleration = (0.58 + 2.5 * Express(Gene.Acceleration, night)) *
-                (1 + 0.06 * Body.Count + 0.88 * stressFraction) * FruitPower;
+                (1 + 0.06 * Body.Count + 0.88 * stressFraction);
             Speed = Math.Min(50, Numbers.Approach(Speed, target, acceleration * seconds));
             double drive = manual == null ? 4 * Numbers.Unit(Express(Gene.MovementDrive, night)) : 0;
             if (drive > Speed) ActivateGene(Gene.MovementDrive);
@@ -623,10 +594,6 @@ namespace Znake
                     DropTail();
                 if (Entering && (!IsResident && field.Contains(head) || Body.TrueForAll(field.Contains))) Entering = false;
                 Moves++;
-                if (FruitPowerUntil != null) FruitPowerUntil.RemoveAll(expiry => expiry <= Moves);
-                if (FruitVisionUntil != null) FruitVisionUntil.RemoveAll(expiry => expiry <= Moves);
-                if (AntiPowerUntil != null) AntiPowerUntil.RemoveAll(expiry => expiry <= Moves);
-                if (AntiVisionUntil != null) AntiVisionUntil.RemoveAll(expiry => expiry <= Moves);
 
                 LargestLength = Math.Max(LargestLength, Body.Count);
                 RecentPath.Add(head);

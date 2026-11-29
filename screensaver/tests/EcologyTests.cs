@@ -8,6 +8,7 @@ namespace Znake.Tests
     {
         public static void Run()
         {
+            AdjacentVinesUnifyAcrossABridge();
             var world = new World(13, 9, 139, null);
             Snake donor = world.Snakes.Single();
             Rgb green = Rgb.StartingGreen, hostile = Rgb.FromBytes(225, 22, 170);
@@ -93,6 +94,44 @@ namespace Znake.Tests
             DonorTraitReachesFruit(Gene.VisitorArrival, 5, 0.02, 0.17);
             DonorTraitReachesFruit(Gene.VisitorArrival, 20, 0.17, 0.02);
             RareBirthAllelesUseWeightedSurvival();
+        }
+
+        private static void AdjacentVinesUnifyAcrossABridge()
+        {
+            var world = new World(16, 8, 139, null, 8);
+            var red = new Rgb(1, 0, 0);
+            var green = new Rgb(0, 1, 0);
+            var blue = new Rgb(0, 0, 1);
+            Vine left = AddVine(world, red, new Cell(1, 2), new Cell(2, 2));
+            Vine right = AddVine(world, blue, new Cell(5, 2), new Cell(6, 2));
+            Vine diagonal = AddVine(world, green, new Cell(7, 3), new Cell(8, 3));
+            var earlierFruit = new Fruit(world.NewId(), right, new Cell(5, 1), 60);
+            world.Fruits.Add(earlierFruit);
+
+            var donor = SnakeTests.Create(new Genome());
+            donor.Skin = green;
+            donor.Heading = 0;
+            donor.LargestLength = 5;
+            donor.Energy = 4;
+            Ecology.Decompose(world, donor, new Cell(4, 2), 0);
+
+            TestRunner.Check(world.Vines.Count == 2 && world.Vines.Contains(left) && world.Vines.Contains(diagonal) &&
+                left.Squares.Count == 6, "An edge-connected bridge joins both vines and leaves corner-only contact separate");
+            TestRunner.Near(left.Nutrition, 16, 1e-9, "Joining vines conserves their nutrients");
+            var average = new Rgb(0.25, 0.50, 0.25);
+            TestRunner.Check(left.Squares.All(square => Rgb.Distance(square.Tone, average) < 1e-9) &&
+                Rgb.Distance(left.FruitColor, average) < 1e-9, "The joined vine uses one averaged color on every square and for new fruit");
+            TestRunner.Check(earlierFruit.VineId == left.Id && Rgb.Distance(earlierFruit.Tone, blue) == 0,
+                "Existing fruit follows the joined vine and keeps its original color");
+        }
+
+        private static Vine AddVine(World world, Rgb tone, Cell first, Cell second)
+        {
+            var vine = new Vine(world.NewId(), new Genome(), tone);
+            vine.Squares.Add(new VineSquare(first, tone, 2));
+            vine.Squares.Add(new VineSquare(second, tone, 2));
+            world.Vines.Add(vine);
+            return vine;
         }
 
         private static void RareBirthAllelesUseWeightedSurvival()

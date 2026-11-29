@@ -226,8 +226,6 @@ namespace Znake
             }
             else
             {
-                double prior = vine.Nutrition;
-                vine.FruitColor = Rgb.Mix(vine.FruitColor, donor.Skin, nutrients / (prior + nutrients));
                 vine.Genes = ChooseSurvivingGenes(vine.Genes, donor.Genes, donor.Skin, night);
                 if (path.All(point => vine.Squares.Any(square => square.Position.Equals(point))))
                 {
@@ -244,12 +242,111 @@ namespace Znake
                 if (square == null)
                     vine.Squares.Add(new VineSquare(point, donor.Skin, portion));
                 else
-                {
-                    square.Tone = Rgb.Mix(square.Tone, donor.Skin, portion / (portion + square.Nutrients));
-                    square.Nutrients += portion;
-                    square.Peak += portion;
-                }
+                    CombineSquare(square, donor.Skin, portion, portion);
             }
+            UnifyColor(vine);
+            MergeTouchingVines(world, night);
+        }
+
+        internal static void MergeTouchingVines(World world, double night)
+        {
+            if (!world.VineContactsChecked)
+                foreach (Vine vine in world.Vines) UnifyColor(vine);
+            world.VineContactsChecked = true;
+            if (world.Vines.Count < 2) return;
+
+            var owners = new Dictionary<Cell, Vine>();
+            var parents = new Dictionary<Vine, Vine>();
+            foreach (Vine vine in world.Vines)
+                foreach (VineSquare square in vine.Squares)
+                {
+                    Vine neighbor;
+                    if (owners.TryGetValue(square.Position, out neighbor)) Join(vine, neighbor, parents);
+                    else owners.Add(square.Position, vine);
+                    foreach (Cell direction in Cell.Directions)
+                        if (owners.TryGetValue(square.Position.Move(direction), out neighbor)) Join(vine, neighbor, parents);
+                }
+            if (parents.Count == 0) return;
+
+            var fruitOwners = new Dictionary<long, long>();
+            foreach (var group in world.Vines.GroupBy(vine => Root(vine, parents)))
+            {
+                if (!group.Skip(1).Any()) continue;
+                Vine receiver = group.Key;
+                var squares = new Dictionary<Cell, VineSquare>();
+                var footprint = new List<VineSquare>();
+                foreach (Vine member in group.OrderBy(vine => vine.Id))
+                {
+                    if (member != receiver)
+                    {
+                        if (!receiver.Genes.Values.SequenceEqual(member.Genes.Values))
+                            receiver.Genes = ChooseSurvivingGenes(receiver.Genes, member.Genes, member.FruitColor, night);
+                        fruitOwners.Add(member.Id, receiver.Id);
+                    }
+                    foreach (VineSquare square in member.Squares)
+                    {
+                        VineSquare existing;
+                        if (squares.TryGetValue(square.Position, out existing))
+                            CombineSquare(existing, square.Tone, square.Nutrients, square.Peak);
+                        else
+                        {
+                            squares.Add(square.Position, square);
+                            footprint.Add(square);
+                        }
+                    }
+                }
+                receiver.Squares = footprint;
+                receiver.Inactive = false;
+                UnifyColor(receiver);
+            }
+            foreach (Fruit fruit in world.Fruits)
+            {
+                long owner;
+                if (fruitOwners.TryGetValue(fruit.VineId, out owner)) fruit.VineId = owner;
+            }
+            world.Vines.RemoveAll(vine => fruitOwners.ContainsKey(vine.Id));
+        }
+
+        private static Vine Root(Vine vine, Dictionary<Vine, Vine> parents)
+        {
+            Vine root = vine;
+            Vine parent;
+            while (parents.TryGetValue(root, out parent)) root = parent;
+            while (parents.TryGetValue(vine, out parent) && parent != root)
+            {
+                parents[vine] = root;
+                vine = parent;
+            }
+            return root;
+        }
+
+        private static void Join(Vine first, Vine second, Dictionary<Vine, Vine> parents)
+        {
+            if (first == second) return;
+            first = Root(first, parents);
+            second = Root(second, parents);
+            if (first.Id < second.Id) parents.Add(second, first);
+            else if (first.Id > second.Id) parents.Add(first, second);
+        }
+
+        private static void CombineSquare(VineSquare square, Rgb tone, double nutrients, double peak)
+        {
+            square.Nutrients += nutrients;
+            square.Peak += peak;
+            square.Tone = Rgb.Mix(square.Tone, tone, nutrients / square.Nutrients);
+        }
+
+        private static void UnifyColor(Vine vine)
+        {
+            double nutrition = 0;
+            Rgb color = vine.FruitColor;
+            foreach (VineSquare square in vine.Squares)
+            {
+                nutrition += square.Nutrients;
+                color = Rgb.Mix(color, square.Tone, square.Nutrients / nutrition);
+            }
+            vine.FruitColor = color;
+            foreach (VineSquare square in vine.Squares) square.Tone = color;
         }
 
         private static List<Cell> DeathFootprint(World world, Snake donor, Cell death)

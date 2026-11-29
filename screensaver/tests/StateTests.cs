@@ -85,6 +85,7 @@ namespace Znake.Tests
                 }
 
                 FruitCheckpoint(Path.Combine(folder, "fruit"));
+                TouchingVinesCheckpoint(Path.Combine(folder, "vines"));
                 MigrateGrowthGenes(Path.Combine(folder, "legacy.json"));
                 CalmGrowthCheckpoint(Path.Combine(folder, "growth"));
             }
@@ -171,6 +172,42 @@ namespace Znake.Tests
                 TestRunner.Check(resumed.Vines.Single().Squares.Count == 0 &&
                     resumed.Fruits.Single().VineId == stem.Id,
                     "Fruit can spend the last nutrient unit and resume with its source vine");
+            }
+        }
+
+        private static void TouchingVinesCheckpoint(string folder)
+        {
+            var world = new World(14, 9, 77, null, 8);
+            var red = new Rgb(1, 0, 0);
+            var blue = new Rgb(0, 0, 1);
+            var left = new Vine(world.NewId(), new Genome(), red);
+            var right = new Vine(world.NewId(), new Genome(), blue);
+            var olderVine = new Vine(world.NewId(), new Genome(), red);
+            left.Squares.Add(new VineSquare(new Cell(3, 3), red, 2));
+            left.Squares.Add(new VineSquare(new Cell(4, 3), red, 2));
+            right.Squares.Add(new VineSquare(new Cell(4, 3), blue, 2));
+            right.Squares.Add(new VineSquare(new Cell(5, 3), blue, 2));
+            olderVine.Squares.Add(new VineSquare(new Cell(10, 6), red, 2));
+            olderVine.Squares.Add(new VineSquare(new Cell(11, 6), blue, 2));
+            world.Vines.AddRange(new[] { left, right, olderVine });
+            world.Fruits.Add(new Fruit(world.NewId(), right, new Cell(2, 1), 60));
+
+            using (var store = StateStore.Open(folder))
+            {
+                DateTime now = DateTime.UtcNow;
+                store.Save(world, now);
+                World resumed = store.Load(now);
+                resumed.Step(ColorGrid.Uniform(14, 9, Rgb.StartingGreen), 0);
+                store.Save(resumed, now);
+
+                World restored = store.Load(now);
+                Vine vine = restored.Vines.Single(item => item.Id == left.Id);
+                TestRunner.Check(restored.Vines.Count == 2 && restored.Fruits.Single().VineId == left.Id &&
+                    vine.Squares.Count == 3 && vine.Squares.Sum(square => square.Peak) == 8,
+                    "A resumed board joins overlapping vines and saves their combined squares and fruit ownership");
+                var average = new Rgb(0.5, 0, 0.5);
+                TestRunner.Check(restored.Vines.Single(item => item.Id == olderVine.Id).Squares.All(square =>
+                    Rgb.Distance(square.Tone, average) < 1e-9), "A resumed board averages mixed colors from an old vine");
             }
         }
     }

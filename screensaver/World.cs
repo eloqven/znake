@@ -44,6 +44,7 @@ namespace Znake
         private ColorGrid previousDesktop;
         private DateTimeOffset? eggClock;
         private double? eggLatitude, eggLongitude;
+        internal bool VineContactsChecked = true;
         public ColorField Field { get; private set; }
         internal ManualSteering Manual { get; set; }
         internal Snake ManualSnake
@@ -522,6 +523,7 @@ namespace Znake
 
         internal void SampleField(ColorGrid desktop, double night)
         {
+            if (!VineContactsChecked) Ecology.MergeTouchingVines(this, night);
             Field = new ColorField(desktop, previousDesktop, Imprints);
             Ecology.TintField(this, Field, night);
             previousDesktop = desktop;
@@ -828,6 +830,7 @@ namespace Znake
         private void Resize(int width, int height)
         {
             if (Width == width && Height == height) return;
+            VineContactsChecked = false;
             int oldWidth = Width, oldHeight = Height;
             Width = width;
             Height = height;

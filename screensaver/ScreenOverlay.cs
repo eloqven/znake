@@ -8,6 +8,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.IO;
+using System.Linq;
 using System.Runtime.Serialization;
 using System.Windows.Forms;
 using System.Drawing.Text;
@@ -24,7 +25,13 @@ namespace Znake
         private readonly Stopwatch clock = new Stopwatch();
         private readonly StateStore store;
         private SaverSettings settings;
-        private readonly Queue<SpeciesTemplate> births = new Queue<SpeciesTemplate>();
+        private sealed class BirthRequest
+        {
+            internal SpeciesTemplate Species;
+            internal int Remaining;
+        }
+
+        private readonly Queue<BirthRequest> births = new Queue<BirthRequest>();
         private World world;
         private DibSurface capture;
         private DibSurface paint;
@@ -72,6 +79,7 @@ namespace Znake
             this.world = world;
             this.viewport = viewport;
             this.resetShowLog = resetShowLog;
+            ApplySettings(settings);
 #if ZNAKE_SMOKE
             if (!viewport.HasValue)
             {
@@ -148,13 +156,25 @@ namespace Znake
             {
                 if (world == null) return null;
                 Snake selected = inspectedSnakeId.HasValue ? world.Snakes.Find(snake => snake.Id == inspectedSnakeId) : null;
-                return selected ?? Resident;
+                return inspectedSnakeId.HasValue ? selected : Resident ?? world.Snakes.FirstOrDefault();
             }
         }
         internal double Night { get; private set; }
         internal bool HasDaylightLocation { get { return settings.Latitude.HasValue && settings.Longitude.HasValue; } }
 
-        internal void ApplySettings(SaverSettings updated) { settings = updated; }
+        internal void ApplySettings(SaverSettings updated)
+        {
+            settings = updated;
+            if (world == null) return;
+            if (!settings.BrowserBerryAi) world.BrowserBerryRules = null;
+            else
+            {
+                if (world.BrowserBerryRules == null) world.BrowserBerryRules = new BrowserBerryOptions();
+                world.BrowserBerryRules.LifelongBond = settings.LifelongBond;
+            }
+            world.FallingDamage = settings.FallingDamage;
+            world.FlashFallLanding = settings.FlashFallLanding;
+        }
 
         internal void SetDebugPause(bool paused)
         {
@@ -180,9 +200,45 @@ namespace Znake
         internal bool ManualActive { get { return world != null && world.Manual != null; } }
         internal event Action ManualEnded;
 
-        internal void BringSpecies(SpeciesTemplate template)
+        internal void BringSpecies(SpeciesTemplate template, int count = 1)
         {
-            births.Enqueue(template);
+            if (count <= 0) throw new ArgumentOutOfRangeException("count");
+            births.Enqueue(new BirthRequest { Species = template, Remaining = count });
+        }
+
+        internal Snake[] LivingSnakes()
+        {
+            return world == null ? new Snake[0] : world.Snakes.ToArray();
+        }
+
+        internal bool InspectSnake(long id)
+        {
+            if (world == null || !world.Snakes.Exists(snake => snake.Id == id)) return false;
+            inspectedSnakeId = id;
+            return true;
+        }
+
+        internal bool RemoveAllSnakes()
+        {
+            if (world == null || world.ShowActive) return false;
+            bool manualBefore = ManualActive;
+            births.Clear();
+            world.RemoveAllSnakes();
+            inspectedSnakeId = null;
+            lastSavedTick = -1;
+            if (manualBefore && ManualEnded != null) ManualEnded();
+            return Save();
+        }
+
+        private void ProcessBirths()
+        {
+            for (int born = 0; births.Count > 0 && born < 64; born++)
+            {
+                BirthRequest request = births.Peek();
+                world.Birth(request.Species, true);
+                if (--request.Remaining == 0) births.Dequeue();
+                lastSavedTick = -1;
+            }
         }
 
         internal AgentReply HandleAgent(string id, AgentRequest request)
@@ -202,7 +258,7 @@ namespace Znake
             if (world == null || !display.Contains(pointer)) return null;
             return world.Snakes.FindLast(snake =>
             {
-                if (snake.AgentToken != null || !world.Contains(snake.Body[0])) return false;
+                if (!world.Contains(snake.Body[0])) return false;
                 Rectangle head = Tile(snake.Body[0], CellSize, GridOffset);
                 head.Offset(display.Location);
                 return head.Contains(pointer);
@@ -337,14 +393,13 @@ namespace Znake
                 capture.ReadPixels(pixels);
                 ColorGrid raw = ColorGrid.Sample(pixels, display.Size, CellSize, GridOffset);
                 if (world == null)
+                {
                     world = new World(raw.Width, raw.Height, unchecked((uint)Guid.NewGuid().GetHashCode()),
                         settings.BirthOverrides(), viewport.HasValue ? CellSize : 0);
-                if (viewport.HasValue) RememberViewport();
-                while (births.Count > 0)
-                {
-                    world.Birth(births.Dequeue(), true);
-                    lastSavedTick = -1;
+                    ApplySettings(settings);
                 }
+                if (viewport.HasValue) RememberViewport();
+                ProcessBirths();
 
                 double time = clock.Elapsed.TotalSeconds;
                 double frameSeconds = time - lastTime;
@@ -368,6 +423,8 @@ namespace Znake
                 while (pendingTime >= World.StepSeconds && stepped < stepBudget && !world.ShowComplete)
                 {
                     world.Step(raw, Night, now, settings.Latitude, settings.Longitude);
+                    if (showLog != null && !showLogUnavailable && world.FallLandingFlash != null)
+                        WriteShowLog(() => showLog.RecordFlash(world));
                     pendingTime -= World.StepSeconds;
                     stepped++;
                 }
@@ -425,7 +482,7 @@ namespace Znake
         private void LogShow(Rectangle bounds)
         {
             if (world == null || !world.ShowActive || showLogUnavailable) return;
-            try
+            WriteShowLog(() =>
             {
                 if (showLog == null)
                 {
@@ -441,10 +498,18 @@ namespace Znake
                 }
                 else
                     showLog.Record(world, movesPerSecond);
+            });
+        }
+
+        private void WriteShowLog(Action write)
+        {
+            try { write(); }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException || error is SerializationException)) throw;
+                Error(error.Message);
+                showLogUnavailable = true;
             }
-            catch (IOException error) { Error(error.Message); showLogUnavailable = true; }
-            catch (UnauthorizedAccessException error) { Error(error.Message); showLogUnavailable = true; }
-            catch (SerializationException error) { Error(error.Message); showLogUnavailable = true; }
         }
 
         private void SampleShowRate(double time)
@@ -511,6 +576,9 @@ namespace Znake
                         graphics.FillRectangle(brush, Tile(entry.Key, CellSize, GridOffset));
                 }
 
+                if (settings.BabyVision && world.BrowserBerryRules != null)
+                    DrawBabyVision(graphics);
+
                 if (viewport.HasValue && settings.BrowserSkin)
                 {
                     Snake selected = GenePanelVisible ? InspectedSnake : null;
@@ -565,11 +633,34 @@ namespace Znake
                         }
                 }
                 if (world.ShowActive) DrawShowHud(graphics);
+                if (settings.FlashFallLanding && world.FallLandingFlash != null)
+                    foreach (Cell landing in world.FallLandingFlash.Landings)
+                        graphics.FillRectangle(Brushes.White, Tile(landing, CellSize, GridOffset));
                 graphics.Flush(FlushIntention.Sync);
             }
 
             if (cornerBounds != null || (viewport.HasValue && !Viewport.FullScreen))
                 paint.DrawInvertedBorder(pixels);
+        }
+
+        private void DrawBabyVision(Graphics graphics)
+        {
+            GraphicsState state = graphics.Save();
+            try
+            {
+                graphics.SetClip(new Rectangle(GridOffset.X, GridOffset.Y, world.Width * CellSize, world.Height * CellSize));
+                using (var pen = new Pen(Color.White, 1.25f))
+                    foreach (Snake snake in world.Snakes)
+                    {
+                        double? radius = world.BabyForagingRadius(snake);
+                        if (!radius.HasValue || !world.Contains(snake.Body[0])) continue;
+                        pen.Color = snake.Skin.ToColor(0.65);
+                        foreach (RectangleF circle in ShowLog.VisionCircles(snake.Body[0], radius.Value,
+                            world.Width, world.Height, CellSize, GridOffset, !world.BrowserBerryRules.Walls))
+                            graphics.DrawEllipse(pen, circle);
+                    }
+            }
+            finally { graphics.Restore(state); }
         }
 
         private void DrawShowHud(Graphics graphics)
@@ -624,7 +715,7 @@ namespace Znake
                         int layers;
                         if (!coverage.TryGetValue(point, out layers)) continue;
                         double? split = snake.SplitOpacity(segment);
-                        double alpha = split ?? (segment == snake.Body.Count - 1 ? tailOpacity : 1);
+                        double alpha = snake.RenderOpacityAt(segment, segment == snake.Body.Count - 1 ? tailOpacity : 1);
                         if (layers > 1 && !split.HasValue) alpha *= World.OverlapOpacity / layers;
                         body.Color = alpha == 1 ? solid : snake.Skin.ToColor(alpha);
                         Rectangle tile = Tile(point, square, offset);

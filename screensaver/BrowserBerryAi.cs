@@ -9,13 +9,14 @@ namespace Znake
     {
         [DataMember(Name = "walls", EmitDefaultValue = false)] public bool Walls = false;
         [DataMember(Name = "preferBerryColors", EmitDefaultValue = false)] public bool PreferBerryColors = false;
+        [DataMember(Name = "lifelongBond", EmitDefaultValue = false)] public bool LifelongBond;
 
         internal string Arguments
         {
             get
             {
                 return " --browser-berry-ai" + (Walls ? " --no-wrap" : "") +
-                    (PreferBerryColors ? " --prefer-berry-colors" : "");
+                    (PreferBerryColors ? " --prefer-berry-colors" : "") + (LifelongBond ? " --lifelong-bond" : "");
             }
         }
     }
@@ -59,11 +60,10 @@ namespace Znake
 
             double gene = Numbers.Signed(snake.Express(Gene.FoodSeeking, 0));
             bool followingParent;
-            Cell? target = ChooseTarget(world, snake, gene, out followingParent);
+            double? forageRadius = world.BabyForagingRadius(snake);
             var occupied = new HashSet<Cell>();
             var berries = new HashSet<Cell>();
-            foreach (Fruit berry in world.Fruits)
-                if (neighborhood.Contains(berry.Position)) berries.Add(berry.Position);
+            Cell? target = ChooseTarget(world, snake, gene, forageRadius, neighborhood, berries, out followingParent);
             ScoreSurroundings(world, snake, moves, neighborhood, occupied);
 
             if (moves.TrueForAll(move => occupied.Contains(move.Position)) && CanMoveTo(world, snake, rear) && !world.IsOccupied(rear))
@@ -93,16 +93,23 @@ namespace Znake
             return selected;
         }
 
-        private static Cell? ChooseTarget(World world, Snake snake, double gene, out bool followingParent)
+        internal static double AdventureRadius(Snake snake)
         {
-            int nearby = Int32.MaxValue;
+            return Math.Round(5 * Math.Max(0.2, 1 + Numbers.Signed(snake.EffectiveGene(Gene.Adventure, 0))),
+                1, MidpointRounding.AwayFromZero);
+        }
+
+        private static Cell? ChooseTarget(World world, Snake snake, double gene, double? radius,
+            HashSet<Cell> neighborhood, HashSet<Cell> nearbyBerries, out bool followingParent)
+        {
             double best = Double.PositiveInfinity;
             Cell? target = null;
             Cell head = snake.Body[0];
             foreach (Fruit berry in world.Fruits)
             {
                 int distance = world.BoardDistance(head, berry.Position);
-                nearby = Math.Min(nearby, distance);
+                if (radius.HasValue && distance > radius.Value) continue;
+                if (neighborhood.Contains(berry.Position)) nearbyBerries.Add(berry.Position);
                 if (gene <= -1) continue;
                 double score = distance * (1 - 2 * Math.Max(0, gene));
                 if (world.BrowserBerryRules.PreferBerryColors)
@@ -112,22 +119,17 @@ namespace Znake
                 target = berry.Position;
             }
 
-            Snake parent = world.DependentParent(snake);
-            followingParent = false;
-            if (parent != null)
-            {
-                double radius = Math.Round(5 * Math.Max(0.2, 1 + Numbers.Signed(snake.Express(Gene.Adventure, 0))),
-                    1, MidpointRounding.AwayFromZero);
+            if (radius.HasValue)
                 snake.ActivateGene(Gene.Adventure);
-                followingParent = !target.HasValue || nearby > radius;
-            }
+            followingParent = radius.HasValue && !target.HasValue;
             if (target.HasValue || gene <= -1) snake.ActivateGene(Gene.FoodSeeking);
-            return followingParent ? parent.Body[0] : target;
+            return followingParent ? world.DependentParent(snake).Body[0] : target;
         }
 
         private static void ScoreSurroundings(World world, Snake snake, List<Move> moves,
             HashSet<Cell> neighborhood, HashSet<Cell> occupied)
         {
+            Snake parent = world.DependentParent(snake);
             foreach (Snake other in world.Snakes)
             {
                 if (other.Body.Count == 0) continue;
@@ -141,18 +143,34 @@ namespace Znake
                         move.ColorField += attraction / Math.Max(1, world.BoardDistance(move.Position, other.Body[0]));
                 }
 
-                bool family = snake.DependentParentId == other.Id || other.DependentParentId == snake.Id ||
-                    (snake.DependentParentId.HasValue && snake.DependentParentId == other.DependentParentId);
                 for (int index = 0; index < other.Body.Count; index++)
                 {
                     Cell point = other.Body[index];
                     if (!neighborhood.Contains(point)) continue;
                     occupied.Add(point);
-                    if (other == snake || index == other.Body.Count - 1 || (index > 0 && family)) continue;
                     foreach (Move move in moves)
-                        if (move.Position.Equals(point)) move.CollisionRisk = Math.Max(move.CollisionRisk, risk);
+                        if (other != snake && move.Position.Equals(point) && ExposedSegment(world, snake, parent, other, index))
+                            move.CollisionRisk = Math.Max(move.CollisionRisk, risk);
                 }
             }
+        }
+
+        internal static bool HitsForeignSnake(World world, Snake snake, Cell cell, SaverRandom random)
+        {
+            Snake parent = world.DependentParent(snake);
+            foreach (Snake other in world.Snakes)
+            {
+                if (other == snake) continue;
+                int index = other.Body.IndexOf(cell);
+                if (index < 0 || !ExposedSegment(world, snake, parent, other, index)) continue;
+                if (random.Next() < 0.01 + 0.99 * ColorDifference(snake.Skin, other.Skin)) return true;
+            }
+            return false;
+        }
+
+        private static bool ExposedSegment(World world, Snake snake, Snake parent, Snake other, int index)
+        {
+            return index == 0 || (index < other.Body.Count - 1 && !world.ProtectsBodyContact(snake, parent, other));
         }
 
         private static double ColorDifference(Rgb first, Rgb second)

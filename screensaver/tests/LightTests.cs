@@ -33,6 +33,19 @@ namespace Znake.Tests
             TestRunner.Near(Daylight.NightAt(noon, 0, 0), 0, 1e-9, "Equatorial noon");
             TestRunner.Check(Daylight.NightAt(noon.AddHours(12), 0, 0) > 0.97, "Local solar midnight");
             TestRunner.Near(Daylight.NightAt(noon, null, null), 0, 1e-9, "Daytime expression with no location");
+            foreach (double? longitude in new double?[] { null, 28.8 })
+            {
+                double? latitude = longitude.HasValue ? (double?)47 : null;
+                DateTimeOffset moon = Daylight.NextWidgetFullMoon(noon, latitude, longitude);
+                TestRunner.Near(Daylight.FruitMoonLift(moon, latitude, longitude), 0.1, 1e-10,
+                    "Fruit growth peaks at the same full moon as egg scheduling");
+                TestRunner.Near(Daylight.FruitMoonLift(moon.AddHours(-3), latitude, longitude), 0.05, 1e-10,
+                    "The waxing fruit lift ramps linearly to its peak");
+                TestRunner.Near(Daylight.FruitMoonLift(moon.AddHours(3), latitude, longitude), 0.05, 1e-10,
+                    "The waning fruit lift ramps linearly after its peak");
+                TestRunner.Near(Daylight.FruitMoonLift(moon.AddHours(6), latitude, longitude), 0, 1e-10,
+                    "The moon lift ends at six hours");
+            }
 
             Rgb green = Rgb.StartingGreen;
             Rgb opposite = Rgb.FromBytes(225, 22, 170);

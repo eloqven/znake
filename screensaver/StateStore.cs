@@ -13,6 +13,11 @@ namespace Znake
     {
         [DataMember(Name = "debug")] public bool Debug = true;
         [DataMember(Name = "browserSkin", EmitDefaultValue = false)] public bool BrowserSkin;
+        [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public bool BrowserBerryAi;
+        [DataMember(Name = "lifelongBond", EmitDefaultValue = false)] public bool LifelongBond;
+        [DataMember(Name = "babyVision", EmitDefaultValue = false)] public bool BabyVision;
+        [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
+        [DataMember(Name = "flashFallLanding", EmitDefaultValue = false)] public bool FlashFallLanding;
         [DataMember(Name = "timeScale", EmitDefaultValue = false)] public double? TimeScale;
         [DataMember(Name = "latitude", EmitDefaultValue = false)] public double? Latitude;
         [DataMember(Name = "longitude", EmitDefaultValue = false)] public double? Longitude;
@@ -116,6 +121,30 @@ namespace Znake
 
         public World Load(DateTime now, bool allowBackupFallback)
         {
+            return Load(now, allowBackupFallback, true);
+        }
+
+        internal static StateStore OpenCommitted(string root)
+        {
+            if (!File.Exists(Path.Combine(root, "world.json")))
+                throw new InvalidDataException("The source run has no committed checkpoint.");
+            try
+            {
+                return new StateStore(root, new FileStream(Path.Combine(root, "world.lock"),
+                    FileMode.Open, FileAccess.Read, FileShare.None));
+            }
+            catch (FileNotFoundException)
+            {
+                throw new InvalidDataException("The source run is missing its checkpoint lock file.");
+            }
+            catch (IOException)
+            {
+                throw new IOException("The source checkpoint is locked by another process.");
+            }
+        }
+
+        internal World Load(DateTime now, bool allowBackupFallback, bool fadeImprints)
+        {
             Checkpoint latest = JsonFiles.Read<Checkpoint>(path, false);
             latestValid = latest != null && Valid(latest);
             if (!allowBackupFallback && !latestValid)
@@ -129,7 +158,7 @@ namespace Znake
                 return null;
             }
 
-            if (!loaded.World.ShowUntilExtinction)
+            if (fadeImprints && !loaded.World.ShowUntilExtinction)
                 loaded.World.FadeImprints(Math.Max(0, (now.Ticks - loaded.SavedUtcTicks) / (double)TimeSpan.TicksPerSecond));
             return loaded.World;
         }
@@ -148,6 +177,7 @@ namespace Znake
             if (data.Version != Version || data.SavedUtcTicks <= 0 || data.SavedUtcTicks > DateTime.MaxValue.Ticks ||
                 world == null || world.Width <= 0 || world.Height <= 0 || world.Ticks < 0 || world.NextId < 2 ||
                 world.NextLayerOrder < 0 || world.ShowMoves < 0 || world.ShowCastSize < 0 ||
+                world.ShowLogOffset < 0 || !Numbers.Nonnegative(world.ShowSeconds) ||
                 (world.ShowComplete && !world.ShowActive) ||
                 (world.ShowUntilExtinction
                     ? !world.ShowActive || !world.ShowNoRespawn || world.ShowGoal != 0 || world.ShowLogOffset < 0
@@ -157,13 +187,20 @@ namespace Znake
                 return false;
 
             var ids = new HashSet<long>();
+            if (world.ShowFounders != null && (world.ShowFounders.Count != world.ShowCastSize ||
+                world.ShowFounders.Distinct().Count() != world.ShowFounders.Count ||
+                world.ShowFounders.Any(id => id <= 0 || id >= world.NextId))) return false;
             foreach (Snake snake in world.Snakes)
             {
                 if (snake == null || !OwnId(world, ids, snake.Id) || !ValidSnake(world, snake))
                     return false;
             }
             int residents = world.Snakes.Count(snake => snake.IsResident);
-            if (world.ShowActive && world.ShowNoRespawn ? residents > 1 : residents != 1) return false;
+            bool allowsEmpty = world.ArenaCleared || (world.ShowActive && world.ShowNoRespawn);
+            if (residents > 1 || (residents == 0 && !allowsEmpty)) return false;
+            var flash = world.FallLandingFlash;
+            if (flash != null && (flash.Tick != world.Ticks || flash.Landings == null ||
+                flash.Landings.Count == 0 || flash.Landings.Any(cell => !world.Contains(cell)))) return false;
 
             var sources = new HashSet<long>();
             foreach (Vine vine in world.Vines)
@@ -206,6 +243,9 @@ namespace Znake
                 snake.LastMovingGene < Gene.Length3 || snake.LastMovingGene >= Gene.Count ||
                 snake.Mood < Affect.Neutral || snake.Mood > Affect.Stressed ||
                 snake.PendingGrowth < 0 || snake.PendingGrowth > 1 ||
+                (snake.SegmentOpacities != null && (snake.SegmentOpacities.Count != snake.Body.Count ||
+                    snake.SegmentOpacities.Any(opacity => opacity.HasValue && !(opacity.Value > 0 && opacity.Value <= 1)))) ||
+                (snake.FruitGrowthAwards != null && snake.FruitGrowthAwards.Any(award => award == null || !award.IsValid)) ||
                 snake.Learned == null || snake.Learned.Length != (int)Gene.Count ||
                 snake.Learned.Any(value => !(value >= -1 && value <= 1)) ||
                 snake.Moves < 0 || snake.ConsecutiveMissedMoves < 0 ||

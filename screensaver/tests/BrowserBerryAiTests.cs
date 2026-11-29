@@ -13,6 +13,8 @@ namespace Znake.Tests
             AdultsSeekAcrossTheBoard();
             WrapAffectsBothTargetAndMove();
             ChildrenUseAdventureAndBecomeIndependent();
+            DependentForagingFiltersBeforeRanking();
+            FamilyBodyProtectionKeepsHeadContact();
             HatchingStartsADependentChild();
             BerryColorsAreAnOptionalPreference();
             CollisionRiskBreaksATargetTie();
@@ -167,6 +169,81 @@ namespace Znake.Tests
             world.Step(ColorGrid.Uniform(world.Width, world.Height, parent.Skin), 0, clock);
             TestRunner.Check(world.Snakes.Count == 2 && world.Snakes[1].DependentParentId == parent.Id,
                 "A hatchling begins dependent when it hatches with its living parent");
+        }
+
+        private static void DependentForagingFiltersBeforeRanking()
+        {
+            World world = Arena(new Cell(8, 8));
+            world.BrowserBerryRules.Walls = true;
+            Snake child = world.Snakes[0];
+            Snake parent = AddStationary(world, new Cell(16, 8), child.Skin);
+            child.DependentParentId = parent.Id;
+            child.Genes[Gene.FoodSeeking] = 1;
+            var nearby = new Cell(8, 7);
+            AddBerry(world, nearby, child.Skin);
+            AddBerry(world, new Cell(13, 8), child.Skin);
+            TestRunner.Near(world.BabyForagingRadius(child).Value, 1.5, 0,
+                "A baby approaching its parent uses the same limited radius for display and berry eligibility");
+            MoveOnce(world, child);
+            TestRunner.Check(child.Body[0].Equals(nearby),
+                "Farthest-berry preference ranks only berries within the approach radius");
+
+            parent.Body[0] = new Cell(12, 7);
+            world.Manual = new ManualSteering { Heading = child.Heading };
+            MoveOnce(world, child);
+            TestRunner.Near(world.BabyForagingRadius(child).Value, 5, 0,
+                "Reaching the parent expands the foraging radius even during manual pause");
+
+            world.BrowserBerryRules.LifelongBond = true;
+            child.Body.Add(new Cell(8, 8));
+            child.LayerOrder.Add(world.NewLayerOrder());
+            MoveOnce(world, child);
+            TestRunner.Check(world.DependentParent(child) == parent && child.ReachedParent,
+                "A lifelong bond survives outgrowth");
+            world.Snakes.Remove(parent);
+            MoveOnce(world, child);
+            TestRunner.Check(!child.DependentParentId.HasValue && !world.BabyForagingRadius(child).HasValue,
+                "Losing a parent releases the bond and hides its circle on the same turn");
+        }
+
+        private static void FamilyBodyProtectionKeepsHeadContact()
+        {
+            foreach (string contact in new[] { "parent body", "sibling body", "unrelated body", "parent head" })
+            {
+                World world = Arena(new Cell(8, 8));
+                Snake child = world.Snakes[0];
+                bool head = contact == "parent head";
+                Snake parent = AddStationary(world, new Cell(head ? 9 : 10, 8), new Rgb(1, 1, 1));
+                Snake obstacle = parent;
+                if (contact == "sibling body" || contact == "unrelated body")
+                    obstacle = AddStationary(world, new Cell(11, 8), parent.Skin);
+                if (contact == "sibling body")
+                {
+                    obstacle.DependentParentId = parent.Id;
+                    parent.Body.Add(new Cell(14, 8));
+                    parent.Body.Add(new Cell(15, 8));
+                }
+                child.DependentParentId = parent.Id;
+                if (!head)
+                {
+                    obstacle.Body.Add(new Cell(9, 8));
+                    obstacle.Body.Add(new Cell(10, 9));
+                }
+                child.Energy = 0.8;
+                child.MutatedChannels = ColorChannels.None;
+                child.Genes[Gene.ManeuverCost] = 0.05;
+                child.Genes[Gene.MovementCostMultiplier] = 1;
+                world.Manual = new ManualSteering { Heading = 0, Paused = false, Boost = true };
+                MoveOnce(world, child);
+                bool protectedBody = contact == "parent body" || contact == "sibling body";
+                TestRunner.Check(world.Snakes.Contains(child) == protectedBody,
+                    "Only dependent family body contact is protected: " + contact);
+                if (protectedBody)
+                {
+                    TestRunner.Check(child.Body[0].Equals(new Cell(9, 8)), "Protected contact allows an actual landing");
+                    TestRunner.Check(child.Energy < 0.8, "A protected family landing still charges physical climb cost");
+                }
+            }
         }
 
         private static void BerryColorsAreAnOptionalPreference()

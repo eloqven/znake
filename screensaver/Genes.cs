@@ -14,7 +14,7 @@ namespace Znake
         Learning, LearningOffset, SelfFeeding, ManeuverCost, StressSmoothing,
         BirthColorFeed, BirthColorGradient, VisionRadius, LengthComfort, FruitInheritance, SquareRecovery,
         FruitSurge, MissedMoveStress, StressJerk, MovementDrive, TailGrowthWindow, TailGrowthCost,
-        MovementCostMultiplier, FoodSeeking, Adventure, Count
+        MovementCostMultiplier, FoodSeeking, Adventure, FruitGrowthOpacity, FallSusceptibility, Count
     }
 
     [DataContract]
@@ -22,7 +22,7 @@ namespace Znake
     {
         [DataMember] public double[] Values = new double[(int)Gene.Count];
         internal static readonly Gene[] EditableGenes = Enumerable.Range(0, (int)Gene.Count)
-            .Select(index => (Gene)index).Where(gene => gene != Gene.FruitInheritance && gene != Gene.FruitSurge).ToArray();
+            .Select(index => (Gene)index).ToArray();
 
         [OnDeserialized]
         private void RestoreNewGenes(StreamingContext context)
@@ -59,15 +59,32 @@ namespace Znake
         public static Genome Roll(SaverRandom random, IDictionary<Gene, double> overrides)
         {
             var genes = new Genome();
-            for (int index = 0; index < (int)Gene.SelfFeeding; index++)
-                genes.Values[index] = random.Between(0.025, 0.17);
-
-            genes[Gene.Length3] = random.Between(0.08, 0.16);
-            genes[Gene.Length5] = random.Between(0.22, 0.36);
-            genes[Gene.Length8] = random.Between(0.025, 0.07);
-            genes[Gene.Length13] = random.Between(0.0003, 0.003);
-            genes[Gene.LearningOffset] = random.Between(-0.14, 0.14);
             genes.SetPrototypeDefaults((int)Gene.SelfFeeding);
+            foreach (Gene gene in EditableGenes)
+            {
+                double center = genes[gene];
+                double spread = center == 0 ? 0.01 : 0.05 * Math.Abs(center);
+                if (gene < Gene.SelfFeeding) { center = 0.0975; spread = 0.0725; }
+                switch (gene)
+                {
+                    case Gene.Length3: center = 0.12; spread = 0.04; break;
+                    case Gene.Length5: center = 0.29; spread = 0.07; break;
+                    case Gene.Length8: center = 0.0475; spread = 0.0225; break;
+                    case Gene.Length13: center = 0.00165; spread = 0.00135; break;
+                    case Gene.LearningOffset: center = 0; spread = 0.14; break;
+                    case Gene.FruitGrowthOpacity: center = 0.495; spread = 0.495; break;
+                    case Gene.TailGrowthCost:
+                        if (overrides != null && overrides.ContainsKey(Gene.TailRelief))
+                        {
+                            genes[gene] = overrides[Gene.TailRelief];
+                            continue;
+                        }
+                        center = genes[Gene.TailRelief];
+                        spread = 0.05 * Math.Abs(center);
+                        break;
+                }
+                genes[gene] = RollValue(random, center, spread);
+            }
 
             if (overrides != null)
             {
@@ -77,10 +94,24 @@ namespace Znake
                         throw new ArgumentOutOfRangeException("overrides", "Invalid gene value for " + entry.Key);
                     genes[entry.Key] = entry.Value;
                 }
-                if (!overrides.ContainsKey(Gene.TailGrowthCost))
-                    genes[Gene.TailGrowthCost] = genes[Gene.TailRelief];
             }
             return genes;
+        }
+
+        internal static double RollValue(SaverRandom random, double center, double spread)
+        {
+            double draw = random.Next();
+            bool negative = draw < 0.5;
+            double rank = negative ? 2 * draw : 2 * (draw - 0.5);
+            double distance;
+            if (rank < 0.9)
+                distance = spread * (rank / 0.9);
+            else
+            {
+                while (random.Next() < 0.1) spread *= 2;
+                distance = spread * Math.Pow(1 - 0.9 * random.Next(), -Math.Log10(2));
+            }
+            return Numbers.Finite(center + (negative ? -distance : distance));
         }
 
         public static bool IsValid(Gene gene, double value)

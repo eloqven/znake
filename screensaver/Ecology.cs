@@ -115,6 +115,7 @@ namespace Znake
             if (index < 0) return false;
             Fruit meal = world.Fruits[index];
             world.Fruits.RemoveAt(index);
+            world.AwardFruitGrowth(snake);
             if (snake.Sensitivity == ColorChannels.None) return true;
             bool poisonous = !snake.MatchesFruitColor(meal.Tone);
             snake.SampleFruit(meal.Tone, poisonous, night, world.WidgetSquare != 0);

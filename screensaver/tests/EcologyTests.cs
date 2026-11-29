@@ -90,10 +90,72 @@ namespace Znake.Tests
             visitorWorld.Step(ColorGrid.Uniform(12, 9, green), 0);
             TestRunner.Check(!visitorWorld.Snakes.Contains(visitor), "A wholly departed visitor leaves permanently");
             FruitRetryCadence();
-            DonorTraitReachesFruit(Gene.Imprint, 9, 0.02, 0.17);
-            DonorTraitReachesFruit(Gene.VisitorArrival, 5, 0.02, 0.17);
-            DonorTraitReachesFruit(Gene.VisitorArrival, 20, 0.17, 0.02);
+            DonorTraitReachesFruit(Gene.Imprint, 28, 0.02, 0.17);
+            DonorTraitReachesFruit(Gene.VisitorArrival, 3, 0.02, 0.17);
+            DonorTraitReachesFruit(Gene.VisitorArrival, 7, 0.17, 0.02);
             RareBirthAllelesUseWeightedSurvival();
+            FruitGrowthCarriesOverflowAndPreservesOtherAwards();
+        }
+
+        private static void FruitGrowthCarriesOverflowAndPreservesOtherAwards()
+        {
+            var world = new World(12, 4, 19, null)
+            {
+                BrowserBerryRules = new BrowserBerryOptions { Walls = true }
+            };
+            var snake = new Snake(world.Snakes[0].Id, true, new Genome(), Rgb.StartingGreen,
+                new List<Cell> { new Cell(1, 1), new Cell(0, 1) }, 0) { Energy = 0.5 };
+            world.Snakes[0] = snake;
+            var trap = new Fruit(world.NewId(), snake, snake.Body[0], 10);
+            world.Fruits.Add(trap);
+            Ecology.Eat(world, snake, trap.Position);
+            TestRunner.Check(snake.Stress > 0 && snake.FruitGrowthAwards == null,
+                "A poisonous berry with zero growth value affects stress without queuing any tail square");
+
+            snake.MutatedChannels = ColorChannels.None;
+            snake.Genes[Gene.FruitGrowthOpacity] = 1.35;
+            world.Fruits.Add(trap);
+            Ecology.Eat(world, snake, trap.Position);
+            snake.Genes[Gene.FruitGrowthOpacity] = 0.2;
+            world.Fruits.Add(trap);
+            Ecology.Eat(world, snake, trap.Position);
+            TestRunner.Check(snake.FruitGrowthAwards.Count == 2 && snake.FruitGrowthAwards[0].WholeSquares == 1 &&
+                Math.Abs(snake.FruitGrowthAwards[0].PartialSquare - 0.35) < 1e-12 &&
+                snake.FruitGrowthAwards[1].PartialSquare == 0.2,
+                "A color-insensitive eater queues each berry's full value before later gene changes");
+
+            world.Manual = new ManualSteering { Heading = 0, Paused = true };
+            ColorGrid grid = ColorGrid.Uniform(12, 4, Rgb.StartingGreen);
+            world.Step(grid, 0);
+            TestRunner.Check(snake.Body.Count == 2 && snake.FruitGrowthAwards.Count == 2,
+                "A paused turn preserves both fruit awards");
+            world.Manual.Paused = false;
+            snake.PendingGrowth = 1;
+            world.Step(grid, 0);
+            TestRunner.Check(snake.Body.Count == 3 && snake.FruitGrowthAwards[0].WholeSquares == 1 &&
+                Math.Abs(snake.FruitGrowthAwards[0].PartialSquare - 0.35) < 1e-12,
+                "Reserved energy growth takes precedence over fruit");
+            world.Step(grid, 0);
+            TestRunner.Check(snake.Body.Count == 4 && snake.FruitOpacityAt(3) == 1 && !snake.FruitOpacityAt(2).HasValue,
+                "The first square from 135 percent growth is opaque");
+            world.Step(grid, 0);
+            TestRunner.Near(snake.FruitOpacityAt(4).Value, 0.35, 1e-12, "Overflow grants a 35 percent tail square");
+            world.Step(grid, 0);
+            TestRunner.Near(snake.FruitOpacityAt(4).Value, 0.35, 1e-12, "Another growth move carries the earlier square's opacity");
+            TestRunner.Near(snake.FruitOpacityAt(5).Value, 0.2, 1e-12, "The next berry's partial square grows in queue order");
+            world.Step(grid, 0);
+            TestRunner.Check(snake.Body.Count == 6 && snake.FruitGrowthAwards == null && snake.FruitOpacityAt(5) == 0.2,
+                "Ordinary movement carries opacity without growing again");
+            snake.EatTail(0);
+            TestRunner.Check(snake.Body.Count == 5 && snake.SegmentOpacities.Count == 5 && snake.FruitOpacityAt(4) > 0.34,
+                "Tail loss removes only the shed square's opacity");
+
+            const double huge = 18014398509481984.0;
+            snake.QueueFruitGrowth(huge);
+            var whole = snake.FruitGrowthAwards[0].WholeSquares;
+            world.Step(grid, 0);
+            TestRunner.Check(snake.FruitGrowthAwards[0].WholeSquares == whole - 1 && snake.FruitOpacityAt(5) == 1,
+                "An award above double's integer precision pays down by exactly one opaque square");
         }
 
         private static void AdjacentVinesUnifyAcrossABridge()
@@ -137,7 +199,7 @@ namespace Znake.Tests
         private static void RareBirthAllelesUseWeightedSurvival()
         {
             Rgb skin = Rgb.StartingGreen;
-            var receiver = Genome.Roll(new SaverRandom(36), null);
+            var receiver = Genome.Roll(new SaverRandom(55), null);
             receiver[Gene.Length3] = 0.08;
             receiver[Gene.Length5] = 0.22;
             receiver[Gene.Length8] = 0.025;

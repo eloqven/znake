@@ -28,7 +28,7 @@ $outDir = Join-Path $PSScriptRoot 'out'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
 $sources = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' -File | ForEach-Object FullName)
-$options = @('/nologo', '/warnaserror+', '/optimize+', '/target:winexe',
+$options = @('/nologo', '/warnaserror+', '/optimize+', '/target:winexe', '/reference:System.Numerics.dll',
     '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Runtime.Serialization.dll', "/win32manifest:$manifest")
 $wpfRefs = @(
     ("/reference:" + (Join-Path $frameworkDir 'WPF\WindowsFormsIntegration.dll')),

@@ -25,6 +25,7 @@ namespace Znake
         private readonly double snapshotSeconds;
         private double nextSnapshot;
         private bool completeWritten;
+        private long lastFlashTick = -1;
 
         private ShowLog(string folder, StreamWriter writer, bool startedNew, bool completeWritten,
             double snapshotSeconds)
@@ -119,6 +120,11 @@ namespace Znake
                 Target = world.ShowGoal,
                 UntilExtinction = world.ShowUntilExtinction,
                 BrowserBerryRules = world.BrowserBerryRules,
+                FallingDamage = world.FallingDamage,
+                FlashFallLanding = world.FlashFallLanding,
+                InitialTick = world.Ticks,
+                SourceFolder = world.SourceRunFolder,
+                SourceTick = world.SourceRunTick,
                 RunSeconds = runSeconds,
                 TimeScale = settings.TimeScale ?? 1,
                 Genes = settings.Genes == null ? new Dictionary<string, double>() : new Dictionary<string, double>(settings.Genes),
@@ -136,6 +142,7 @@ namespace Znake
         internal void Record(World world, double movesPerSecond, bool force = false, double night = 0)
         {
             if (!world.ShowActive) return;
+            RecordFlash(world);
             if (world.ShowComplete)
             {
                 if (completeWritten) return;
@@ -158,6 +165,7 @@ namespace Znake
                 Population = world.Snakes.Count,
                 MovesPerSecond = movesPerSecond,
                 Complete = world.ShowComplete,
+                FallFlash = world.FlashFallLanding ? world.FallLandingFlash : null,
                 Bodies = new List<ShowLogSnake>(world.Snakes.Count),
                 Fruits = new List<ShowLogMark>(world.Fruits.Count),
                 Eggs = new List<ShowLogMark>(world.Eggs == null ? 0 : world.Eggs.Count),
@@ -172,7 +180,8 @@ namespace Znake
                     Resident = snake.IsResident,
                     Entering = snake.Entering,
                     Heading = snake.Heading,
-                    VisionRadius = world.BrowserBerryRules == null ? snake.EffectiveGene(Gene.VisionRadius, night) : 100,
+                    VisionRadius = world.BrowserBerryRules == null ? snake.EffectiveGene(Gene.VisionRadius, night) : 0,
+                    BabyRadius = world.BabyForagingRadius(snake),
                     Red = Byte(snake.Skin.R),
                     Green = Byte(snake.Skin.G),
                     Blue = Byte(snake.Skin.B),
@@ -180,6 +189,12 @@ namespace Znake
                 };
                 foreach (Cell point in snake.Body)
                     body.Points.Add(new ShowLogPoint { X = point.X, Y = point.Y });
+                if (snake.SegmentOpacities != null || snake.SplitHeadOpacity.HasValue || snake.SplitTailOpacity.HasValue)
+                {
+                    body.Opacities = new List<double>(snake.Body.Count);
+                    for (int index = 0; index < snake.Body.Count; index++)
+                        body.Opacities.Add(snake.RenderOpacityAt(index, 1));
+                }
                 record.Bodies.Add(body);
             }
 
@@ -193,6 +208,29 @@ namespace Znake
                     record.Vines.Add(Mark(square.Position, square.Tone));
 
             Write(record);
+        }
+
+        internal void RecordFlash(World world)
+        {
+            FallFlash flash = world.FallLandingFlash;
+            if (!world.FlashFallLanding || flash == null || flash.Tick == lastFlashTick) return;
+            Write(new ShowLogFall { Tick = flash.Tick, FallFlash = flash });
+            lastFlashTick = flash.Tick;
+        }
+
+        internal static IEnumerable<RectangleF> VisionCircles(Cell head, double radius, int width, int height,
+            double square, PointF offset, bool wrap)
+        {
+            double centerX = head.X + 0.5, centerY = head.Y + 0.5;
+            int firstX = wrap && centerX + radius > width ? -width : 0;
+            int lastX = wrap && centerX < radius ? width : 0;
+            int firstY = wrap && centerY + radius > height ? -height : 0;
+            int lastY = wrap && centerY < radius ? height : 0;
+            for (int y = firstY; y <= lastY; y += Math.Max(1, height))
+                for (int x = firstX; x <= lastX; x += Math.Max(1, width))
+                    yield return new RectangleF((float)(offset.X + (centerX + x - radius) * square),
+                        (float)(offset.Y + (centerY + y - radius) * square),
+                        (float)(2 * radius * square), (float)(2 * radius * square));
         }
 
         internal long CheckpointOffset()
@@ -252,6 +290,11 @@ namespace Znake
         [DataMember(Name = "target")] public long Target;
         [DataMember(Name = "untilExtinction", EmitDefaultValue = false)] public bool UntilExtinction;
         [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
+        [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
+        [DataMember(Name = "flashFallLanding", EmitDefaultValue = false)] public bool FlashFallLanding;
+        [DataMember(Name = "initialTick", EmitDefaultValue = false)] public long InitialTick;
+        [DataMember(Name = "sourceFolder", EmitDefaultValue = false)] public string SourceFolder;
+        [DataMember(Name = "sourceTick", EmitDefaultValue = false)] public long? SourceTick;
         [DataMember(Name = "runSeconds", EmitDefaultValue = false)] public double RunSeconds;
         [DataMember(Name = "timeScale")] public double TimeScale;
         [DataMember(Name = "genes")] public Dictionary<string, double> Genes;
@@ -260,6 +303,14 @@ namespace Znake
         [DataMember(Name = "gridOffsetY")] public int GridOffsetY;
         [DataMember(Name = "background")] public string Background;
         [DataMember(Name = "notes")] public string Notes;
+    }
+
+    [DataContract]
+    internal sealed class ShowLogFall
+    {
+        [DataMember(Name = "type")] public string Type = "fall";
+        [DataMember(Name = "tick")] public long Tick;
+        [DataMember(Name = "fallFlash")] public FallFlash FallFlash;
     }
 
     [DataContract]
@@ -274,7 +325,8 @@ namespace Znake
         [DataMember(Name = "population")] public int Population;
         [DataMember(Name = "movesPerSecond")] public double MovesPerSecond;
         [DataMember(Name = "complete")] public bool Complete;
-        [DataMember(Name = "bodies")] public List<ShowLogSnake> Bodies;
+        [DataMember(Name = "fallFlash", EmitDefaultValue = false)] public FallFlash FallFlash;
+        [DataMember(Name = "bodies", EmitDefaultValue = false)] public List<ShowLogSnake> Bodies;
         [DataMember(Name = "fruits")] public List<ShowLogMark> Fruits;
         [DataMember(Name = "eggs")] public List<ShowLogMark> Eggs;
         [DataMember(Name = "vines")] public List<ShowLogMark> Vines;
@@ -288,6 +340,8 @@ namespace Znake
         [DataMember(Name = "entering")] public bool Entering;
         [DataMember(Name = "heading")] public int Heading;
         [DataMember(Name = "visionRadius")] public double VisionRadius;
+        [DataMember(Name = "babyRadius", EmitDefaultValue = false)] public double? BabyRadius;
+        [DataMember(Name = "opacities", EmitDefaultValue = false)] public List<double> Opacities;
         [DataMember(Name = "red")] public int Red;
         [DataMember(Name = "green")] public int Green;
         [DataMember(Name = "blue")] public int Blue;

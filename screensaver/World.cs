@@ -40,10 +40,18 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public bool ShowUntilExtinction;
         [DataMember(EmitDefaultValue = false)] public long ShowLogOffset = 0;
         [DataMember(EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules = null;
+        [DataMember(EmitDefaultValue = false)] public bool ArenaCleared;
+        [DataMember(EmitDefaultValue = false)] public bool FallingDamage;
+        [DataMember(EmitDefaultValue = false)] public bool FlashFallLanding;
+        [DataMember(EmitDefaultValue = false)] public FallFlash FallLandingFlash;
+        [DataMember(EmitDefaultValue = false)] public string SourceRunFolder = null;
+        [DataMember(EmitDefaultValue = false)] public long? SourceRunTick = null;
+        [DataMember(EmitDefaultValue = false)] public List<long> ShowFounders;
 
         private ColorGrid previousDesktop;
         private DateTimeOffset? eggClock;
         private double? eggLatitude, eggLongitude;
+        private double fruitMoonLift;
         internal bool VineContactsChecked = true;
         public ColorField Field { get; private set; }
         internal ManualSteering Manual { get; set; }
@@ -109,10 +117,17 @@ namespace Znake
         public void Step(ColorGrid desktop, double night, DateTimeOffset? now = null,
             double? latitude = null, double? longitude = null)
         {
-            eggClock = WidgetSquare == 0 ? null : now;
+            eggClock = now;
             eggLatitude = latitude;
             eggLongitude = longitude;
+            fruitMoonLift = now.HasValue ? Daylight.FruitMoonLift(now.Value, latitude, longitude) : 0;
             Advance(desktop, night, StepSeconds, true);
+        }
+
+        internal void AwardFruitGrowth(Snake snake)
+        {
+            double value = snake.Express(Gene.FruitGrowthOpacity, 0) + fruitMoonLift;
+            if (value > 0) snake.QueueFruitGrowth(value);
         }
 
         internal void ReplayStep(ColorGrid desktop, double night, double seconds)
@@ -127,12 +142,9 @@ namespace Znake
             FadeImprints(seconds);
             SampleField(desktop, night);
             var random = new SaverRandom(RandomState);
-            World habitat = WidgetSquare == 0 ? null : this;
-            if (habitat != null && NextLayerOrder == 0)
-            {
-                NextLayerOrder = 1;
-                foreach (Snake snake in Snakes) PlaceInitialLayers(snake);
-            }
+            World habitat = decompose ? this : null;
+            if (habitat != null) EnsureLayers();
+            FallLandingFlash = null;
 
             Snake[] active = Snakes.ToArray();
             CollectReadyEggs(random);
@@ -140,12 +152,12 @@ namespace Znake
             foreach (Snake snake in active)
             {
                 if (snake.AgentToken != null) continue;
+                UpdateFamily(snake);
                 ManualSteering steering = snake == selected ? Manual : null;
                 long moves = snake.Moves;
                 snake.Advance(Field, night, seconds, random,
                     point => Stamp(snake, point, night, random),
                     point => Arrive(snake, point, night, random), habitat, steering);
-                if (snake.DependentParentId.HasValue) DependentParent(snake);
                 if (ShowActive) ShowMoves += snake.Moves - moves;
                 if (steering == null || !steering.Paused) LayEgg(snake);
 
@@ -164,24 +176,27 @@ namespace Znake
                     Snakes.Remove(snake);
             }
             if (selected != null && !Snakes.Contains(selected)) Manual = null;
+            foreach (Snake snake in Snakes) UpdateFamily(snake);
 
             if (decompose)
                 Ecology.Advance(this, seconds, night);
             TryVisitor(random, night, seconds);
             RandomState = random.State;
             Ticks++;
+            if (FallLandingFlash != null) FallLandingFlash.Tick = Ticks;
             CheckShowComplete();
         }
 
         internal void MoveAgent(Snake snake, int heading, bool bypass, double night)
         {
+            EnsureLayers();
+            UpdateFamily(snake);
             var random = new SaverRandom(RandomState);
             var control = new ManualSteering { Heading = heading, Paused = false, Boost = bypass, SingleMove = true };
             long moves = snake.Moves;
             snake.Advance(Field, night, StepSeconds, random,
                 point => Stamp(snake, point, night, random),
                 point => Arrive(snake, point, night, random), this, control);
-            if (snake.DependentParentId.HasValue) DependentParent(snake);
             if (ShowActive) ShowMoves += snake.Moves - moves;
             LayEgg(snake);
             RandomState = random.State;
@@ -192,14 +207,20 @@ namespace Znake
                 Snakes.Remove(snake);
             }
             else if (!snake.Entering && !snake.VisibleOn(Field)) Snakes.Remove(snake);
+            foreach (Snake other in Snakes) UpdateFamily(other);
             CheckShowComplete();
         }
 
         private void CheckShowComplete()
         {
             if (!ShowActive) return;
-            if ((ShowNoRespawn && Snakes.Count == 0) || (!ShowUntilExtinction && ShowMoves >= ShowGoal))
+            if ((ShowNoRespawn && IsExtinct) || (!ShowUntilExtinction && ShowMoves >= ShowGoal))
                 ShowComplete = true;
+        }
+
+        internal bool IsExtinct
+        {
+            get { return Snakes.Count == 0 && (Eggs == null || !Eggs.Values.Any(egg => Contains(egg.Position))); }
         }
 
         internal void StartShow(int cast, bool noRespawn = false, bool randomSpawn = false, bool untilExtinction = false)
@@ -242,6 +263,7 @@ namespace Znake
                 if (slot >= 0) used.Add(slot);
                 while (Snakes.Count < cast) AddOpeningSnake(random, used);
             }
+            ShowFounders = Snakes.Select(snake => snake.Id).ToList();
             RandomState = random.State;
         }
 
@@ -252,6 +274,7 @@ namespace Znake
             Cell head = PickFreeCell(random, occupiedHeads);
             List<Cell> body = BuildInArenaBody(head, length, random, occupiedCells, out heading);
             snake.Body = body;
+            snake.SegmentOpacities = null;
             snake.Heading = heading;
             snake.Entering = false;
             snake.Speed = 1;
@@ -413,11 +436,20 @@ namespace Znake
             int remaining = cut + 1;
             Cell tip = parent.Body[parent.Body.Count - 1];
             int layers = browserSkin || parent.SplitTailOpacity.HasValue ? 1 : SegmentCount(tip);
-            double oldTip = parent.SplitTailOpacity ?? (browserSkin ? parent.BrowserTailOpacity(night) : parent.TailOpacity(night));
+            double originalTip = parent.FruitOpacityAt(parent.Body.Count - 1).HasValue ? 1 :
+                (browserSkin ? parent.BrowserTailOpacity(night) : parent.TailOpacity(night));
+            double oldTip = parent.SplitTailOpacity ?? originalTip;
             if (layers > 1) oldTip *= OverlapOpacity / layers;
             double half = browserSkin ? 0.325 : 0.5;
             List<Cell> detached = parent.Body.GetRange(cut, parent.Body.Count - cut);
             detached.Reverse();
+            List<double?> detachedOpacities = null;
+            if (parent.SegmentOpacities != null)
+            {
+                detachedOpacities = parent.SegmentOpacities.GetRange(cut, detached.Count);
+                detachedOpacities.Reverse();
+                parent.SegmentOpacities.RemoveRange(remaining, parent.SegmentOpacities.Count - remaining);
+            }
             parent.Body.RemoveRange(remaining, parent.Body.Count - remaining);
             if (parent.LayerOrder != null)
                 parent.LayerOrder.RemoveRange(remaining, parent.LayerOrder.Count - remaining);
@@ -441,6 +473,9 @@ namespace Znake
                     BirthColor = parent.BirthColor,
                     MutatedChannels = parent.MutatedChannels,
                     Speed = parent.Speed,
+                    StaysInArena = parent.StaysInArena,
+                    DependentParentId = BrowserBerryRules == null ? null : (long?)parent.Id,
+                    SegmentOpacities = detachedOpacities == null ? null : detachedOpacities.GetRange(start, body.Count),
                     SplitHeadOpacity = start == 0 ? (double?)oldTip : null,
                     SplitTailOpacity = start + body.Count == detached.Count ? (double?)half : null
                 };
@@ -507,6 +542,8 @@ namespace Znake
                 if (parent != null) baby.DependentParentId = parent.Id;
                 BrowserBerryAi.MutateHatchlingGenes(baby.Genes, random);
             }
+            baby.StaysInArena = ShowActive || (parent != null && parent.StaysInArena);
+            EnsureLayers();
             PlaceInitialLayers(baby);
             Snakes.Add(baby);
             Eggs.Remove(parentId);
@@ -514,11 +551,37 @@ namespace Znake
 
         internal Snake DependentParent(Snake child)
         {
-            if (!child.DependentParentId.HasValue) return null;
+            if (BrowserBerryRules == null || !child.DependentParentId.HasValue) return null;
             Snake parent = Snakes.Find(snake => snake.Id == child.DependentParentId.Value);
-            if (parent != null && child.Body.Count <= parent.Body.Count) return parent;
-            child.DependentParentId = null;
-            return null;
+            return parent != null && parent.Body.Count > 0 &&
+                (BrowserBerryRules.LifelongBond || child.Body.Count <= parent.Body.Count) ? parent : null;
+        }
+
+        private void UpdateFamily(Snake child)
+        {
+            if (BrowserBerryRules == null || !child.DependentParentId.HasValue) return;
+            Snake parent = DependentParent(child);
+            if (parent == null)
+            {
+                child.DependentParentId = null;
+                child.ReachedParent = false;
+            }
+            else if (!child.ReachedParent)
+                child.ReachedParent = BoardDistance(child.Body[0], parent.Body[0]) <= BrowserBerryAi.AdventureRadius(child);
+        }
+
+        internal double? BabyForagingRadius(Snake child)
+        {
+            if (DependentParent(child) == null) return null;
+            double radius = BrowserBerryAi.AdventureRadius(child);
+            return child.ReachedParent ? radius : Math.Min(1.5, radius);
+        }
+
+        internal bool ProtectsBodyContact(Snake first, Snake parent, Snake second)
+        {
+            if (parent == second) return true;
+            Snake otherParent = DependentParent(second);
+            return otherParent == first || (parent != null && otherParent == parent);
         }
 
         internal void SampleField(ColorGrid desktop, double night)
@@ -595,6 +658,8 @@ namespace Znake
             Fruits.RemoveAll(fruit => !Contains(fruit.Position));
             if (Eggs != null)
                 foreach (Egg egg in Eggs.Values) egg.Position = egg.Position.Move(shift);
+            if (FallLandingFlash != null)
+                ReframeFallFlash(point => point.Move(shift));
             if (Manual != null && Manual.TailPass.HasValue)
                 Manual.TailPass = Manual.TailPass.Value.Move(shift);
             Imprints = Imprints.Where(entry => Contains(entry.Key.Move(shift)))
@@ -657,9 +722,20 @@ namespace Znake
             return false;
         }
 
-        internal long NewLayerOrder() { return NextLayerOrder++; }
+        internal long NewLayerOrder()
+        {
+            if (NextLayerOrder == 0) NextLayerOrder = 1;
+            return NextLayerOrder++;
+        }
 
-        private void PlaceInitialLayers(Snake snake)
+        private void EnsureLayers()
+        {
+            if (NextLayerOrder > 0) return;
+            NextLayerOrder = 1;
+            foreach (Snake snake in Snakes) PlaceInitialLayers(snake);
+        }
+
+        internal void PlaceInitialLayers(Snake snake)
         {
             snake.LayerOrder = new List<long>(snake.Body.Count);
             for (int index = 0; index < snake.Body.Count; index++) snake.LayerOrder.Add(0);
@@ -678,21 +754,90 @@ namespace Znake
 
         internal int JumpHeight(Snake snake, Cell destination, int ignoredLayers = 0)
         {
-            int landingLayer = SegmentCount(destination) - ignoredLayers;
-            if (landingLayer <= 0) return 0;
-            return Math.Max(1, landingLayer - HeadLayer(snake));
+            return ClimbHeight(snake, LandingLayer(destination, ignoredLayers));
+        }
+
+        internal int LandingLayer(Cell destination, int ignoredLayers = 0)
+        {
+            return Math.Max(0, SegmentCount(destination) - ignoredLayers);
+        }
+
+        internal int ClimbHeight(Snake snake, int landingLayer)
+        {
+            if (landingLayer == 0) return 0;
+            int rise = landingLayer - HeadLayer(snake);
+            return rise == 0 ? 1 : Math.Max(0, rise);
         }
 
         internal int HeadLayer(Snake snake)
         {
             Cell origin = snake.Body[0];
+            if (snake.LayerOrder == null) return 0;
             long headOrder = snake.LayerOrder[0];
             int launchLayer = 0;
             foreach (Snake other in Snakes)
                 for (int index = 0; index < other.Body.Count; index++)
-                    if (other.Body[index].Equals(origin) && other.LayerOrder[index] < headOrder)
+                    if (other.LayerOrder != null && other.Body[index].Equals(origin) && other.LayerOrder[index] < headOrder)
                         launchLayer++;
             return launchLayer;
+        }
+
+        internal int FallHeading(Snake snake, SaverRandom random, out int drop)
+        {
+            drop = 0;
+            Cell head = snake.Body[0];
+            if (!Contains(head)) return -1;
+            int launch = HeadLayer(snake);
+            if (launch == 0) return -1;
+
+            int first = -1, second = -1;
+            int firstDrop = 0, secondDrop = 0;
+            var seen = new HashSet<Cell>();
+            for (int heading = 0; heading < Cell.Directions.Length; heading++)
+            {
+                Cell landing = MoveDestination(head, heading);
+                if (!Contains(landing) || landing.Equals(head) || !seen.Add(landing)) continue;
+                if (BrowserBerryRules != null && !BrowserBerryAi.CanMoveTo(this, snake, landing)) continue;
+                int difference = launch - LandingLayer(landing);
+                if (difference > firstDrop)
+                {
+                    second = first;
+                    secondDrop = firstDrop;
+                    first = heading;
+                    firstDrop = difference;
+                }
+                else if (difference > secondDrop)
+                {
+                    second = heading;
+                    secondDrop = difference;
+                }
+            }
+            if (first < 0) return -1;
+            double mean = second < 0 ? firstDrop : 0.5 * (firstDrop + secondDrop);
+            double susceptibility = Numbers.Signed(snake.Express(Gene.FallSusceptibility, 0));
+            if (susceptibility > -1) snake.ActivateGene(Gene.FallSusceptibility);
+            double probability = 1 - Math.Pow(0.9, mean * (1 + susceptibility));
+            if (random.Next() >= probability) return -1;
+            if (second >= 0 && random.Index(2) == 1)
+            {
+                drop = secondDrop;
+                return second;
+            }
+            drop = firstDrop;
+            return first;
+        }
+
+        internal void RecordFall(Cell landing)
+        {
+            if (!FlashFallLanding) return;
+            if (FallLandingFlash == null) FallLandingFlash = new FallFlash { Tick = Ticks };
+            if (!FallLandingFlash.Landings.Contains(landing)) FallLandingFlash.Landings.Add(landing);
+        }
+
+        private void ReframeFallFlash(Func<Cell, Cell> map)
+        {
+            FallLandingFlash.Landings = FallLandingFlash.Landings.Select(map).Where(Contains).Distinct().ToList();
+            if (FallLandingFlash.Landings.Count == 0) FallLandingFlash = null;
         }
 
         private Snake AddResident(Genome genes, Rgb skin, SaverRandom random, int? birthLength = null)
@@ -742,6 +887,15 @@ namespace Znake
             snake.StaysInArena = staysInArena;
             RandomState = random.State;
             return snake;
+        }
+
+        internal void RemoveAllSnakes()
+        {
+            Snakes.Clear();
+            if (Eggs != null) Eggs.Clear();
+            Manual = null;
+            FallLandingFlash = null;
+            ArenaCleared = true;
         }
 
         internal Snake AddVisitor(SaverRandom random, SpeciesTemplate template = null)
@@ -864,6 +1018,8 @@ namespace Znake
                 fruit.Position = Map(fruit.Position, oldWidth, oldHeight);
             if (Eggs != null)
                 foreach (Egg egg in Eggs.Values) egg.Position = Map(egg.Position, oldWidth, oldHeight);
+            if (FallLandingFlash != null)
+                ReframeFallFlash(point => Map(point, oldWidth, oldHeight));
 
             var resized = new Dictionary<Cell, Tint>();
             foreach (var imprint in Imprints)
@@ -894,5 +1050,12 @@ namespace Znake
             return new Cell(Math.Max(0, Math.Min(Width - 1, point.X)),
                 Math.Max(0, Math.Min(Height - 1, point.Y)));
         }
+    }
+
+    [DataContract]
+    internal sealed class FallFlash
+    {
+        [DataMember(Name = "tick")] public long Tick;
+        [DataMember(Name = "landings")] public List<Cell> Landings = new List<Cell>();
     }
 }

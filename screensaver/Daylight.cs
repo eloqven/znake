@@ -41,7 +41,17 @@ namespace Znake
 
         internal static DateTimeOffset NextWidgetFullMoon(DateTimeOffset now, double? latitude, double? longitude)
         {
-            DateTimeOffset earliest = now.AddHours(1);
+            return MoonAtOrAfter(now.AddHours(1), latitude, longitude);
+        }
+
+        internal static double FruitMoonLift(DateTimeOffset now, double? latitude, double? longitude)
+        {
+            DateTimeOffset peak = MoonAtOrAfter(now.AddHours(-6), latitude, longitude);
+            return 0.10 * Numbers.Unit(1 - Math.Abs((peak - now).TotalHours) / 6);
+        }
+
+        private static DateTimeOffset MoonAtOrAfter(DateTimeOffset earliest, double? latitude, double? longitude)
+        {
             if (!latitude.HasValue || !longitude.HasValue)
             {
                 TimeZoneInfo local = TimeZoneInfo.Local;

@@ -13,6 +13,8 @@ namespace Znake.Tests
             FeedingOnlyUsesLiveSkinWhenEnabledAndOverlapping();
             ManualSteeringUsesOneMoveBypassAndAdditiveCost();
             JumpCostUsesTheRiseBetweenStacks();
+            SeededFallsUseTheTwoLowestLandingsAndFlashOneTurn();
+            FallsRespectTheActiveSteeringRules();
             ShortSnakesPayLessToTurn();
             RadialVisionFindsFoodAndSteersTowardIt();
             SquaresRecoverAfterGeometricCooldowns();
@@ -81,7 +83,7 @@ namespace Znake.Tests
             var head = new Cell(2, 2);
             var body = new List<Cell> { head, new Cell(1, 2), head };
             Genome genes = Genome.Roll(new SaverRandom(8), null);
-            TestRunner.Check(genes[Gene.SelfFeeding] == 0, "Self feeding starts at zero");
+            genes[Gene.SelfFeeding] = 0;
             var baseline = new Snake(1, true, genes, Rgb.StartingGreen, body, 0);
             baseline.Advance(field, 0, World.StepSeconds, new SaverRandom(10), null, null);
             var enabled = new Snake(2, true, genes.Copy(), Rgb.StartingGreen, new List<Cell>(body), 0);
@@ -106,6 +108,7 @@ namespace Znake.Tests
             snake.Heading = 0;
             snake.Genes[Gene.NightBoost] = 0;
             snake.Genes[Gene.ManeuverCost] = 0.05;
+            snake.Genes[Gene.MovementCostMultiplier] = 1;
             snake.Genes[Gene.LengthComfort] = 0;
             snake.Genes[Gene.Imprint] = 0;
             snake.Energy = 0.8;
@@ -152,6 +155,7 @@ namespace Znake.Tests
             snake.Heading = 0;
             snake.Speed = 1;
             snake.Motion = 0.99;
+            snake.Genes[Gene.VisionRadius] = 5;
             var vine = new Vine(world.NewId(), snake.Genes.Copy(), snake.Skin);
             world.Vines.Add(vine);
             world.Fruits.Add(new Fruit(world.NewId(), vine, berry, 10));
@@ -226,6 +230,7 @@ namespace Znake.Tests
             snake.Genes[Gene.ManeuverCost] = 0;
             snake.Genes[Gene.StressCapacity] = 1;
             snake.Genes[Gene.VisitorArrival] = 0;
+            snake.Genes[Gene.MissedMoveStress] = 0.20;
             world.Manual = new ManualSteering { Heading = 0 };
             ColorGrid field = ColorGrid.Uniform(8, 8, snake.Skin);
             world.Step(field, 0);
@@ -277,6 +282,7 @@ namespace Znake.Tests
             snake.MutatedChannels = ColorChannels.All;
             snake.ConsecutiveMissedMoves = 4;
             snake.Motion = 0.99;
+            snake.Genes[Gene.MissedMoveStress] = 0.20;
             world.Manual = new ManualSteering { Heading = 0 };
             if (worn) world.ConsumeSquares(snake.Body, 0);
             world.Step(ColorGrid.Uniform(12, 9, color), 0);
@@ -466,18 +472,21 @@ namespace Znake.Tests
             var head = new Cell(3, 2);
             var twoLayers = new Cell(3, 3);
             var threeLayers = new Cell(4, 3);
+            var oneLayer = new Cell(5, 3);
             resident.Body = new List<Cell> { head, new Cell(2, 2), new Cell(1, 2) };
             resident.RecentPath = new List<Cell>(resident.Body);
             resident.Heading = 0;
             resident.Genes[Gene.NightBoost] = 0;
             resident.Genes[Gene.ManeuverCost] = 0.05;
+            resident.Genes[Gene.MovementCostMultiplier] = 1;
             resident.Genes[Gene.LengthComfort] = 0;
             resident.Genes[Gene.Imprint] = 0;
             resident.Genes[Gene.BirthColorFeed] = 0;
             resident.Energy = 0.8;
             resident.Speed = 1;
             world.Snakes.Add(new Snake(world.NewId(), false, resident.Genes.Copy(), resident.Skin,
-                new List<Cell> { twoLayers, twoLayers, threeLayers, threeLayers, threeLayers }, 0));
+                new List<Cell> { twoLayers, twoLayers, threeLayers, threeLayers, threeLayers, oneLayer }, 0)
+                { AgentToken = "stack" });
             world.Manual = new ManualSteering { Heading = 1 };
             world.Step(grid, 0);
             TestRunner.Check(world.JumpHeight(resident, twoLayers) == 2 &&
@@ -498,6 +507,9 @@ namespace Znake.Tests
             world.Step(grid, 0);
             TestRunner.Check(resident.Body[0].Equals(threeLayers), "The next jump lands on the higher stack");
             TestRunner.Near(resident.Energy, 0.736, 1e-9, "Rising one layer charges three units at the length-three rate");
+            TestRunner.Near(world.JumpHeight(resident, twoLayers), 1, 0, "An occupied landing at the same height costs one climb unit");
+            TestRunner.Near(world.JumpHeight(resident, oneLayer), 0, 0,
+                "Descending to a lower occupied cell adds no climb cost");
         }
 
         private static void ShortSnakesPayLessToTurn()
@@ -509,6 +521,100 @@ namespace Znake.Tests
             CheckTurnCost(6, 1, 0.05);
             CheckTurnCost(3, 0.5, 0.004);
             CheckTurnCost(3, 2, 0.016);
+        }
+
+        private static void SeededFallsUseTheTwoLowestLandingsAndFlashOneTurn()
+        {
+            var landingCells = new HashSet<Cell>();
+            uint fallingSeed = 0;
+            for (uint seed = 1; seed <= 30; seed++)
+            {
+                World fixture = FallFixture(seed, true, true);
+                Snake snake = fixture.Snakes[1];
+                fixture.Step(ColorGrid.Uniform(8, 8, snake.Skin), 0);
+                landingCells.Add(snake.Body[0]);
+                if (fixture.FallLandingFlash != null && fallingSeed == 0) fallingSeed = seed;
+            }
+            TestRunner.Check(landingCells.SetEquals(new[] { new Cell(3, 2), new Cell(2, 3), new Cell(4, 3) }),
+                "Seeded falls choose both lowest landings or retain steering if the roll fails");
+
+            TestRunner.Check(fallingSeed != 0, "The seeded probe contains a confirmed fall");
+            World on = FallFixture(fallingSeed, true, true);
+            World off = FallFixture(fallingSeed, true, false);
+            World disabled = FallFixture(fallingSeed, false, true);
+            ColorGrid field = ColorGrid.Uniform(8, 8, new Rgb(0, 0, 0));
+            on.Step(field, 0);
+            off.Step(field, 0);
+            disabled.Step(field, 0);
+            Snake falling = on.Snakes[1];
+            Cell landed = falling.Body[0];
+            int drop = landed.Equals(new Cell(3, 2)) ? 4 : 3;
+            TestRunner.Near(falling.Energy, 0.8 - drop * 2 * 0.06 / 3, 1e-10,
+                "The chosen drop costs one-third of the uphill energy with no forced turn surcharge");
+            TestRunner.Near(falling.Stress, drop * 2 * 0.06 / 3, 1e-10,
+                "The chosen drop charges the same maneuver stress");
+            TestRunner.Check(on.FallLandingFlash.Tick == on.Ticks && on.FallLandingFlash.Landings[0].Equals(landed) &&
+                off.FallLandingFlash == null && off.RandomState == on.RandomState &&
+                off.Snakes[1].Body[0].Equals(landed) && off.Snakes[1].Energy == falling.Energy &&
+                off.Snakes[1].GeneActivity(Gene.FallSusceptibility) == falling.GeneActivity(Gene.FallSusceptibility),
+                "Flash toggles only the actual landing mark and has no RNG or gameplay effect");
+            TestRunner.Check(disabled.Snakes[1].Body[0].Equals(new Cell(4, 3)) &&
+                disabled.Snakes[1].GeneActivity(Gene.FallSusceptibility) == 0 && disabled.FallLandingFlash == null,
+                "Disabling falls keeps normal steering and never evaluates the susceptibility gene");
+            on.Manual.Paused = true;
+            on.Step(field, 0);
+            TestRunner.Check(on.FallLandingFlash == null, "The landing mark expires on the next game turn");
+        }
+
+        private static World FallFixture(uint seed, bool falling, bool flash)
+        {
+            var world = new World(8, 8, 11, null)
+            {
+                FallingDamage = falling, FlashFallLanding = flash
+            };
+            var origin = new Cell(3, 3);
+            var east = new Cell(4, 3);
+            var south = new Cell(3, 4);
+            var layers = new List<Cell> { new Cell(7, 7), origin, origin, origin, origin,
+                east, east, east, east, south, south, new Cell(2, 3), new Cell(0, 0) };
+            Snake resident = world.Snakes[0];
+            world.Snakes[0] = new Snake(resident.Id, true, new Genome(), new Rgb(), layers, 0) { AgentToken = "stack" };
+            var snake = new Snake(world.NewId(), false, new Genome(), new Rgb(),
+                new List<Cell> { origin, new Cell(3, 5), new Cell(4, 5), new Cell(5, 5), new Cell(6, 5) }, 0)
+            {
+                Energy = 0.8, MutatedChannels = ColorChannels.None
+            };
+            snake.Genes[Gene.ManeuverCost] = 0.06;
+            snake.Genes[Gene.MovementCostMultiplier] = 1;
+            world.Snakes.Add(snake);
+            world.Manual = new ManualSteering { SnakeId = snake.Id, Heading = 0, Paused = false, Boost = true, SingleMove = true };
+            world.RandomState = seed;
+            return world;
+        }
+
+        private static void FallsRespectTheActiveSteeringRules()
+        {
+            var downhill = new Cell(2, 3);
+            foreach (bool browser in new[] { false, true })
+            {
+                World world = FallFixture(1, false, false);
+                if (browser) world.BrowserBerryRules = new BrowserBerryOptions { Walls = true };
+                Snake mover = world.Snakes[1];
+                world.Snakes[0].Body.Remove(downhill);
+                mover.Body[2] = downhill;
+                mover.Genes[Gene.FallSusceptibility] = 1;
+                world.Manual.Paused = true;
+                world.Step(ColorGrid.Uniform(8, 8, mover.Skin), 0);
+                var random = new SaverRandom(1);
+                bool choseMiddle = false;
+                for (int trial = 0; trial < 60; trial++)
+                {
+                    int drop;
+                    int heading = world.FallHeading(mover, random, out drop);
+                    choseMiddle |= heading == 2;
+                }
+                TestRunner.Check(choseMiddle != browser, "The fall check honors the active mode's self-overlap rule");
+            }
         }
 
         private static void CheckTurnCost(int length, double multiplier, double expected)
@@ -563,7 +669,7 @@ namespace Znake.Tests
                 Skin = skin, MutatedChannels = mask, Energy = 0.2, Stress = 0.4
             };
             var field = new ColorField(ColorGrid.Uniform(5, 5, environment), null, null);
-            snake.Advance(field, 0, World.StepSeconds, new SaverRandom(10), null, null, new World(5, 5, 1, null));
+            snake.Advance(field, 0, World.StepSeconds, new SaverRandom(10), null, null, new World(5, 5, 1, null, 24));
             return snake;
         }
 

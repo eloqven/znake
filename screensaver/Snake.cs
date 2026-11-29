@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Numerics;
 using System.Runtime.Serialization;
 
 namespace Znake
@@ -41,6 +43,8 @@ namespace Znake
         }
         [DataMember] public List<Cell> Body;
         [DataMember(EmitDefaultValue = false)] public List<long> LayerOrder;
+        [DataMember(EmitDefaultValue = false)] public List<double?> SegmentOpacities;
+        [DataMember(EmitDefaultValue = false)] public List<FruitGrowthAward> FruitGrowthAwards;
         [DataMember] public List<Cell> RecentPath;
         [DataMember] public int LargestLength;
         [DataMember] public int Heading;
@@ -66,6 +70,7 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public bool StaysInArena;
         [DataMember(EmitDefaultValue = false)] public bool LaidEggAtLength;
         [DataMember(EmitDefaultValue = false)] public long? DependentParentId;
+        [DataMember(EmitDefaultValue = false)] public bool ReachedParent;
         [DataMember(EmitDefaultValue = false)] public double? SplitHeadOpacity;
         [DataMember(EmitDefaultValue = false)] public double? SplitTailOpacity;
         [DataMember(EmitDefaultValue = false)] public double? IdleColorSeconds;
@@ -135,7 +140,8 @@ namespace Znake
             return gene > Gene.Length13 && gene != Gene.LearningOffset && gene != Gene.NightBoost &&
                 gene != Gene.VisionRadius && gene != Gene.MovementDrive &&
                 gene != Gene.TailGrowthWindow && gene != Gene.MovementCostMultiplier &&
-                gene != Gene.FoodSeeking && gene != Gene.Adventure;
+                gene != Gene.FoodSeeking && gene != Gene.Adventure &&
+                gene != Gene.FruitGrowthOpacity && gene != Gene.FallSusceptibility;
         }
 
         internal double ManeuverUnitCost(double night, bool track = false)
@@ -187,6 +193,41 @@ namespace Znake
         {
             if (index == 0 && SplitHeadOpacity.HasValue) return SplitHeadOpacity;
             return index == Body.Count - 1 ? SplitTailOpacity : null;
+        }
+
+        internal double? FruitOpacityAt(int index)
+        {
+            return SegmentOpacities == null ? null : SegmentOpacities[index];
+        }
+
+        internal double RenderOpacityAt(int index, double normalOpacity)
+        {
+            double? split = SplitOpacity(index);
+            return split.HasValue ? split.Value * (FruitOpacityAt(index) ?? 1) : FruitOpacityAt(index) ?? normalOpacity;
+        }
+
+        internal void QueueFruitGrowth(double value)
+        {
+            if (FruitGrowthAwards == null) FruitGrowthAwards = new List<FruitGrowthAward>();
+            FruitGrowthAwards.Add(new FruitGrowthAward(value));
+            ActivateGene(Gene.FruitGrowthOpacity);
+        }
+
+        private void GrowFromFruit()
+        {
+            FruitGrowthAward award = FruitGrowthAwards[0];
+            double opacity = award.TakeSquare();
+            if (SegmentOpacities == null)
+            {
+                SegmentOpacities = new List<double?>(Body.Count);
+                for (int index = 0; index < Body.Count - 1; index++) SegmentOpacities.Add(null);
+            }
+            SegmentOpacities.Add(opacity);
+            if (!award.HasSquares)
+            {
+                FruitGrowthAwards.RemoveAt(0);
+                if (FruitGrowthAwards.Count == 0) FruitGrowthAwards = null;
+            }
         }
 
         internal void EatTail(double night)
@@ -269,6 +310,7 @@ namespace Znake
             usedGenes = activeGenes = inhibitedGenes = 0;
             bool paused = manual != null && manual.Paused;
             bool fixedTurns = habitat != null && habitat.BrowserBerryRules != null;
+            bool squareHabitat = habitat != null && habitat.WidgetSquare != 0;
             double startingCapacity = Capacity(night);
             double previousRatio = Numbers.Unit(Stress / startingCapacity);
             if (!CalmForTailGrowth(night, startingCapacity))
@@ -288,24 +330,25 @@ namespace Znake
             SprintRemaining -= sprintTime;
             MovementExposure exposure = MoveAndSample(field, night, seconds, sprintTime / seconds, previousRatio,
                 random, crossing, arrived, habitat, manual, fixedTurns);
+            if (Body.Count == 0) return;
             if ((Entering || !IsResident) && !VisibleOn(field))
                 return;
             if (paused && !exposure.SampledColor && exposure.MissedStress == 0)
             {
-                if (habitat != null && !fixedTurns) TrackStress(previousRatio, previousRatio, seconds);
+                if (squareHabitat && !fixedTurns) TrackStress(previousRatio, previousRatio, seconds);
                 return;
             }
 
             Rgb environment = exposure.Color;
             LightResponse response = exposure.Light;
-            if (habitat != null && (response.Feed > 0 || response.Pressure > 0))
+            if (squareHabitat && (response.Feed > 0 || response.Pressure > 0))
             {
                 double strength = habitat.SquareStrength(Body);
                 response.Feed *= strength;
                 response.Pressure *= strength;
                 if (strength > 0) habitat.ConsumeSquares(Body, Express(Gene.SquareRecovery, night));
             }
-            double lengthLoad = habitat == null || paused ? 0 : LengthLoad(Body.Count, night, true) * seconds;
+            double lengthLoad = !squareHabitat || paused ? 0 : LengthLoad(Body.Count, night, true) * seconds;
             Energy = Math.Max(0, Numbers.Finite(Energy + response.Energy(seconds) -
                 exposure.ManeuverCost - lengthLoad));
             if (exposure.SampledColor)
@@ -347,11 +390,11 @@ namespace Znake
 
             Affect before = Mood;
             RecordAffect(Stress / capacity, calmCause, stressCause, night);
-            if (habitat != null && Body.Count > 0 && before == Affect.Stressed && Mood == Affect.Calm)
+            if (squareHabitat && Body.Count > 0 && before == Affect.Stressed && Mood == Affect.Calm)
                 Ecology.DropAntifruit(habitat, this, night);
             if (Body.Count > 0 && exposure.SampledColor && !paused)
                 Spend(environment, night, seconds, random);
-            if (habitat != null)
+            if (squareHabitat)
             {
                 if (!fixedTurns) TrackStress(previousRatio, Stress / capacity, seconds);
                 double retention = Numbers.Unit(Express(Gene.StressSmoothing, night)) * 0.98;
@@ -484,6 +527,7 @@ namespace Znake
         {
             var exposure = new MovementExposure();
             bool paused = manual != null && manual.Paused;
+            bool squareHabitat = habitat != null && habitat.WidgetSquare != 0;
             LightResponse? initialLight = null;
             int missed = 0;
             bool canReverse = false;
@@ -526,7 +570,11 @@ namespace Znake
                 bool choosing = !Exiting && manual == null && (!Entering || field.Contains(Body[0]));
                 bool flickerWon = false;
                 bool jerkTurn = false;
-                int next = manual != null ? ManualHeading(manual) : choosing
+                int fallDrop = 0;
+                int fallHeading = habitat != null && habitat.FallingDamage
+                    ? habitat.FallHeading(this, random, out fallDrop) : -1;
+                bool falling = fallHeading >= 0;
+                int next = falling ? fallHeading : manual != null ? ManualHeading(manual) : choosing
                     ? ChooseHeading(field, night, stressFraction, random, habitat, canReverse, out flickerWon, out jerkTurn) : Heading;
                 if (next < 0)
                 {
@@ -547,8 +595,9 @@ namespace Znake
                     if (HasSplitTailAt(head)) cutLayers++;
                     if (manual.TailPassClone != null && manual.TailPassClone.HasSplitTailAt(head)) cutLayers++;
                 }
-                int jumpHeight = habitat == null ? 0 : habitat.JumpHeight(this, head, cutLayers);
-                bool boosted = manual != null && manual.Boost;
+                int landingLayer = habitat == null || falling ? 0 : habitat.LandingLayer(head, cutLayers);
+                int jumpHeight = habitat == null || falling ? 0 : habitat.ClimbHeight(this, landingLayer);
+                bool boosted = manual != null && manual.Boost && !falling;
                 if (manual != null && jumpHeight > 0 && !boosted)
                 {
                     missed++;
@@ -564,8 +613,18 @@ namespace Znake
                     manual.Boost = false;
                     if (jumpHeight == 0 && !fixedTurns) ActivateGene(Gene.Sprint);
                 }
+                if (browserArena && (falling || landingLayer > 0) &&
+                    BrowserBerryAi.HitsForeignSnake(habitat, this, head, random))
+                {
+                    if (falling) habitat.RecordFall(head);
+                    RecentPath.Add(head);
+                    Body.Clear();
+                    LayerOrder.Clear();
+                    SegmentOpacities = null;
+                    return exposure;
+                }
                 int jumpUnits = Math.Max(jumpHeight, boosted ? 1 : 0);
-                int maneuver = (next != Heading ? 1 : 0) + 2 * jumpUnits;
+                double maneuver = falling ? 2 * fallDrop / 3.0 : (next != Heading ? 1 : 0) + 2 * jumpUnits;
                 if (habitat != null && maneuver != 0)
                 {
                     exposure.ManeuverCost += maneuver * ManeuverUnitCost(night, true);
@@ -575,7 +634,7 @@ namespace Znake
 
                 if (!initialLight.HasValue)
                 {
-                    exposure.Light = SenseBody(field, night, random, habitat != null, out exposure.Color);
+                    exposure.Light = SenseBody(field, night, random, squareHabitat, out exposure.Color);
                     exposure.SampledColor = true;
                     initialLight = exposure.Light;
                 }
@@ -585,7 +644,7 @@ namespace Znake
                         (burstFraction > 0 ? Gene.Sprint : Gene.Speed);
 
                 Heading = next;
-                if (habitat != null && !fixedTurns) exposure.MissedStress += ChargeMissedMoves(missed, night, field, habitat);
+                if (squareHabitat && !fixedTurns) exposure.MissedStress += ChargeMissedMoves(missed, night, field, habitat);
                 missed = 0;
                 ConsecutiveMissedMoves = 0;
                 IdleColorSeconds = null;
@@ -596,20 +655,30 @@ namespace Znake
                     Exiting = true;
                 bool releasesTail = Body[Body.Count - 1].Equals(head);
                 Body.Insert(0, head);
-                if (habitat != null) LayerOrder.Insert(0, habitat.NewLayerOrder());
+                if (habitat != null)
+                {
+                    if (LayerOrder == null) habitat.PlaceInitialLayers(this);
+                    else LayerOrder.Insert(0, habitat.NewLayerOrder());
+                }
                 if (releasesTail)
-                    DropTail();
+                    DropTail(true);
                 else if (PendingGrowth > 0)
+                {
                     PendingGrowth--;
+                    if (SegmentOpacities != null) SegmentOpacities.Add(null);
+                }
+                else if (FruitGrowthAwards != null && FruitGrowthAwards.Count > 0)
+                    GrowFromFruit();
                 else if (TailGrowthWait == 0)
                 {
                     TailGrowthWait = null;
+                    if (SegmentOpacities != null) SegmentOpacities.Add(null);
                     Stress = Math.Min(Capacity(night), Stress + TailStress(Gene.TailGrowthCost, night));
                     ActivateGene(Gene.TailGrowthWindow);
                     ActivateGene(Gene.TailGrowthCost);
                 }
                 else
-                    DropTail();
+                    DropTail(true);
                 if (Entering && (!IsResident && field.Contains(head) || Body.TrueForAll(field.Contains))) Entering = false;
                 Moves++;
 
@@ -620,23 +689,24 @@ namespace Znake
 
                 if (crossing != null)
                 {
-                    if (habitat != null) crossing(head);
+                    if (squareHabitat) crossing(head);
                     else foreach (Cell point in Body) crossing(point);
                 }
+                if (falling) habitat.RecordFall(head);
                 if (arrived != null)
                 {
                     arrived(head);
                     if (TailGrowthWait.HasValue) CheckTailGrowthBand(night, Capacity(night));
                 }
 
-                exposure.Light = SenseBody(field, night, random, habitat != null, out exposure.Color);
+                exposure.Light = SenseBody(field, night, random, squareHabitat, out exposure.Color);
                 if (choosing && !fixedTurns && exposure.Light.Feed > priorLight.Feed + ResponseTolerance)
                     exposure.FeedingCause = LastMovingGene;
                 if (flickerWon && exposure.Light.Pressure > priorLight.Pressure + ResponseTolerance)
                     exposure.FlickerRaisedPressure = true;
             }
 
-            if (habitat != null && !fixedTurns)
+            if (squareHabitat && !fixedTurns)
             {
                 if ((paused || missed > 0) && !IdleColorSeconds.HasValue) IdleColorSeconds = 0;
                 exposure.MissedStress += ChargeMissedMoves(missed, night, field, habitat);
@@ -690,7 +760,7 @@ namespace Znake
                 }
                 IdleColorSeconds = elapsed % IdleColorInterval;
             }
-            exposure.Light = SenseBody(field, night, random, habitat != null, out exposure.Color);
+            exposure.Light = SenseBody(field, night, random, habitat != null && habitat.WidgetSquare != 0, out exposure.Color);
             exposure.SampledColor = true;
         }
 
@@ -704,12 +774,13 @@ namespace Znake
             return SplitTailOpacity.HasValue && Body.Count > 0 && Body[Body.Count - 1].Equals(point);
         }
 
-        private void DropTail()
+        private void DropTail(bool moved = false)
         {
             int tail = Body.Count - 1;
             Body.RemoveAt(tail);
             SplitTailOpacity = null;
             if (LayerOrder != null) LayerOrder.RemoveAt(tail);
+            if (!moved && SegmentOpacities != null) SegmentOpacities.RemoveAt(tail);
         }
 
         private LightResponse SenseBody(ColorField field, double night, SaverRandom random, bool homeAffinity,
@@ -787,7 +858,7 @@ namespace Znake
                 flickerWon = false;
                 return BrowserBerryAi.ChooseHeading(habitat, this, random);
             }
-            if (habitat != null)
+            if (habitat != null && habitat.WidgetSquare != 0)
             {
                 int jerk = TryStressJerk(field, habitat, night, random);
                 if (jerk >= 0)
@@ -881,6 +952,46 @@ namespace Znake
                 ActivateGene(Gene.StressJerk);
             }
             return -1;
+        }
+    }
+
+    [DataContract]
+    internal sealed class FruitGrowthAward
+    {
+        internal BigInteger WholeSquares { get; private set; }
+        [DataMember(Name = "partialSquare", EmitDefaultValue = false)] internal double PartialSquare { get; private set; }
+
+        [DataMember(Name = "wholeSquares", EmitDefaultValue = false)]
+        private string SavedWholeSquares
+        {
+            get { return WholeSquares.IsZero ? null : WholeSquares.ToString(CultureInfo.InvariantCulture); }
+            set
+            {
+                BigInteger count;
+                WholeSquares = BigInteger.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count)
+                    ? count : BigInteger.MinusOne;
+            }
+        }
+
+        internal FruitGrowthAward(double value)
+        {
+            WholeSquares = new BigInteger(value);
+            PartialSquare = value % 1;
+        }
+
+        internal bool HasSquares { get { return WholeSquares.Sign > 0 || PartialSquare > 0; } }
+        internal bool IsValid { get { return WholeSquares.Sign >= 0 && PartialSquare >= 0 && PartialSquare < 1 && HasSquares; } }
+
+        internal double TakeSquare()
+        {
+            if (WholeSquares.Sign > 0)
+            {
+                WholeSquares--;
+                return 1;
+            }
+            double opacity = PartialSquare;
+            PartialSquare = 0;
+            return opacity;
         }
     }
 }

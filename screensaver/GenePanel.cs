@@ -286,6 +286,10 @@ namespace Znake
                 case Gene.MovementCostMultiplier: return "Scales turn and jump costs. 1 keeps the standard curve. Each square below five multiplies the cost by 0.4.";
                 case Gene.FoodSeeking: return "In Browser berry AI, 0 targets the nearest berry, 1 favors the farthest, and -1 suppresses food seeking.";
                 case Gene.Adventure: return "In Browser berry AI, scales a hatchling's five-square foraging radius while it follows a parent.";
+                case Gene.FruitGrowthOpacity: return "Tail growth per berry. Each 1.0 gives one opaque square, and a positive remainder gives a translucent square. Full moon can add 0.10.";
+                case Gene.FallSusceptibility: return "Scales the chance of falling when Falling damage is on. Values at or below -1 disable falls, and values at or above 1 give twice the neutral exponent.";
+                case Gene.FruitInheritance:
+                case Gene.FruitSurge: return "Legacy genome value retained in saved species and checkpoints.";
                 default: return "";
             }
         }

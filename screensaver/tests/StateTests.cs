@@ -88,6 +88,8 @@ namespace Znake.Tests
                 TouchingVinesCheckpoint(Path.Combine(folder, "vines"));
                 MigrateGrowthGenes(Path.Combine(folder, "legacy.json"));
                 CalmGrowthCheckpoint(Path.Combine(folder, "growth"));
+                ClearedArenaAndFruitCheckpoint(Path.Combine(folder, "arena"));
+                GenomeTailsAreUnbounded();
             }
             finally
             {
@@ -95,11 +97,80 @@ namespace Znake.Tests
             }
         }
 
+        private static void ClearedArenaAndFruitCheckpoint(string root)
+        {
+            var world = new World(14, 7, 87, null, 24) { FallingDamage = true, FlashFallLanding = true };
+            Snake original = world.Snakes[0];
+            original.Genes[Gene.FruitGrowthOpacity] = 4.2;
+            original.Genes[Gene.FallSusceptibility] = -3.7;
+            original.QueueFruitGrowth(4.2);
+            original.SegmentOpacities = original.Body.Select(cell => (double?)0.35).ToList();
+            SpeciesTemplate template = SpeciesTemplate.FromSnake(original);
+            world.Eggs = new Dictionary<long, Egg> { { original.Id, new Egg
+            {
+                Parent = template, Position = new Cell(3, 3), DueUtcTicks = DateTime.UtcNow.Ticks
+            } } };
+            using (StateStore store = StateStore.Open(root))
+            {
+                DateTime now = DateTime.UtcNow;
+                store.Save(world, now);
+                World saved = store.Load(now);
+                TestRunner.Check(saved.FallingDamage && saved.FlashFallLanding &&
+                    saved.Snakes[0].FruitGrowthAwards.Single().WholeSquares == 4 &&
+                    Math.Abs(saved.Snakes[0].FruitGrowthAwards.Single().PartialSquare - 0.2) < 1e-12 &&
+                    saved.Snakes[0].SegmentOpacities.All(value => value == 0.35) &&
+                    saved.Eggs[original.Id].Parent.Genes[Gene.FallSusceptibility] == -3.7,
+                    "Checkpoint loads pending growth, partial body squares, unrestricted alleles and both fall options");
+                world.RemoveAllSnakes();
+                store.Save(world, now);
+            }
+            using (StateStore store = StateStore.Open(root))
+            {
+                World empty = store.Load(DateTime.UtcNow);
+                TestRunner.Check(empty.Snakes.Count == 0 && empty.Eggs.Count == 0 && empty.ArenaCleared,
+                    "Reopening an intentionally cleared arena restores zero snakes and eggs");
+                List<Snake> born = Enumerable.Range(0, 3).Select(index => empty.Birth(template, true)).ToList();
+                TestRunner.Check(born.Select(snake => snake.Id).Distinct().Count() == 3 &&
+                    born.All(snake => snake.Id > original.Id && snake.Genes[Gene.FruitGrowthOpacity] == 4.2) &&
+                    !Object.ReferenceEquals(born[0].Genes, born[1].Genes),
+                    "Rebirth from one saved species preserves its raw alleles with distinct IDs and genomes");
+                store.Save(empty, DateTime.UtcNow);
+            }
+        }
+
+        private static void GenomeTailsAreUnbounded()
+        {
+            var random = new SaverRandom(742);
+            var matching = new SaverRandom(742);
+            TestRunner.Check(Genome.Roll(random, null).Values.SequenceEqual(Genome.Roll(matching, null).Values),
+                "Founders drawn from the same seed have the same genome");
+            int beyondOne = 0, beyondTwo = 0, beyondFour = 0;
+            bool negative = false, aboveOne = false;
+            for (int i = 0; i < 200000; i++)
+            {
+                double value = Genome.RollValue(random, 0.5, 0.5);
+                double deviations = Math.Abs(value - 0.5) / 0.5;
+                if (deviations >= 1) beyondOne++;
+                if (deviations >= 2) beyondTwo++;
+                if (deviations >= 4) beyondFour++;
+                negative |= value < -1;
+                aboveOne |= value > 2;
+            }
+            TestRunner.Check(negative && aboveOne && NearOneTenth(beyondTwo, beyondOne) &&
+                NearOneTenth(beyondFour, beyondTwo), "Doubled genome deviations are tenfold rarer on the unlimited tails");
+        }
+
+        private static bool NearOneTenth(int reduced, int baseline)
+        {
+            return reduced > 0.08 * baseline && reduced < 0.12 * baseline;
+        }
+
         private static void MigrateGrowthGenes(string path)
         {
             Genome genome = Genome.Roll(new SaverRandom(82), new Dictionary<Gene, double> { { Gene.TailRelief, 0.33 } });
             TestRunner.Near(genome[Gene.TailGrowthCost], 0.33, 1e-9, "New snake defaults use its configured relief");
-            TestRunner.Near(genome[Gene.MovementCostMultiplier], 1, 0, "New snakes start at the standard movement cost");
+            TestRunner.Near(genome[Gene.MovementCostMultiplier], 1, 0.05,
+                "The seeded founder varies around standard movement cost");
             var snake = SnakeTests.Create(genome);
             snake.Genes[Gene.TailGrowthCost] = 0.47;
             snake.Genes[Gene.TailRelief] = 0.28;
@@ -122,6 +193,8 @@ namespace Znake.Tests
             TestRunner.Near(migrated.Genes[Gene.TailGrowthWindow], 0.1, 1e-9, "Older saves default to 90% calm");
             TestRunner.Near(migrated.Genes[Gene.TailGrowthCost], 0.28, 1e-9, "Older saves copy their own tail relief");
             TestRunner.Near(migrated.Genes[Gene.MovementCostMultiplier], 1, 0, "Older saves use the standard movement cost");
+            TestRunner.Check(migrated.Genes[Gene.FruitGrowthOpacity] == 0 && migrated.Genes[Gene.FallSusceptibility] == 0,
+                "Older saves migrate to zero base fruit growth and neutral fall susceptibility");
         }
 
         private static void CalmGrowthCheckpoint(string folder)
@@ -130,6 +203,7 @@ namespace Znake.Tests
             Snake snake = original.Snakes.Single();
             snake.Genes[Gene.MovementDrive] = 1;
             snake.Genes[Gene.VisitorArrival] = 0;
+            snake.Genes[Gene.ManeuverCost] = 0;
             snake.MutatedChannels = ColorChannels.None;
             var grid = ColorGrid.Uniform(24, 12, snake.Skin);
             for (int tick = 0; tick < 8; tick++) original.Step(grid, 0);
@@ -147,7 +221,8 @@ namespace Znake.Tests
                     resumed.Step(grid, 0);
                 }
                 Snake loaded = resumed.Snakes.Single();
-                TestRunner.Check(snake.Body.Count > length && loaded.Body.SequenceEqual(snake.Body) &&
+                TestRunner.Check(snake.Body.Count > length, "The calm-growth fixture gains at least one square");
+                TestRunner.Check(loaded.Body.SequenceEqual(snake.Body) &&
                     loaded.Stress == snake.Stress && loaded.TailGrowthWait == snake.TailGrowthWait &&
                     resumed.RandomState == original.RandomState, "Seeded calm growth continues identically after reload");
             }

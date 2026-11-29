@@ -27,7 +27,10 @@ namespace Znake
         private readonly ToolStripMenuItem startShow = new ToolStripMenuItem("Start 55-Snake Show");
         private readonly ToolStripMenuItem resumeShow = new ToolStripMenuItem("Resume Show");
         private readonly ToolStripMenuItem regularArena = new ToolStripMenuItem("Return to Regular Arena");
-        private readonly ToolStripMenuItem birth = new ToolStripMenuItem("Birth");
+        private readonly ToolStripMenuItem birth = new ToolStripMenuItem("Birth N");
+        private readonly ToolStripMenuItem roster = new ToolStripMenuItem("Living snakes");
+        private readonly ToolStripMenuItem clearArena = new ToolStripMenuItem("Remove all snakes");
+        private string birthCount = "1";
         private readonly ToolStripMenuItem timeMenu = new ToolStripMenuItem("Time 1x");
         private readonly ToolStripTextBox customTime = new ToolStripTextBox { AccessibleName = "Custom time multiplier" };
         private readonly ToolStripMenuItem squareSkin = new ToolStripMenuItem("Desktop squares") { Checked = true };
@@ -50,6 +53,7 @@ namespace Znake
         private int wheelRemainder;
         private int manualRegistrations;
         private WidgetViewport? dragView;
+        private long? clickedHead;
         private Point dragPointer;
 
         [STAThread]
@@ -100,6 +104,13 @@ namespace Znake
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Genes", null, delegate { ToggleGenePanel(); });
             menu.Items.Add(birth);
+            menu.Items.Add(clearArena);
+            menu.Items.Add(roster);
+            clearArena.Click += delegate
+            {
+                if (!showingShow && overlay == null) ToggleOverlay();
+                if (overlay != null && !showingShow) overlay.RemoveAllSnakes();
+            };
             var skin = new ToolStripMenuItem("Skin");
             squareSkin.Click += delegate { SelectSkin(false); };
             browserSkin.Click += delegate { SelectSkin(true); };
@@ -109,7 +120,7 @@ namespace Znake
             BuildTimeMenu();
             menu.Items.Add(timeMenu);
             menu.Items.Add("Settings", null, delegate { OpenSettings(); });
-            menu.Opening += delegate { RefreshBirthMenu(); RefreshShowMenu(); };
+            menu.Opening += delegate { RefreshBirthMenu(); RefreshShowMenu(); RefreshRoster(); };
             menu.Items.Add("Quit Znake", null, delegate
             {
                 if (overlay != null) overlay.Close();
@@ -248,7 +259,11 @@ namespace Znake
                 birth.DropDownItems.RemoveAt(0);
                 previous.Dispose();
             }
-            birth.DropDownItems.Add("Random snake", null, delegate { SpawnFromTray(null); });
+            birth.DropDownItems.Add(new ToolStripMenuItem("Number of snakes") { Enabled = false });
+            var count = new ToolStripTextBox { Text = birthCount, AccessibleName = "Number of snakes" };
+            count.TextChanged += delegate { birthCount = count.Text; };
+            birth.DropDownItems.Add(count);
+            birth.DropDownItems.Add("Random snakes", null, delegate { SpawnFromTray(null); });
             try
             {
                 var savedSpecies = species.List();
@@ -265,8 +280,36 @@ namespace Znake
 
         private void SpawnFromTray(SpeciesTemplate template)
         {
+            int count;
+            if (!Int32.TryParse(birthCount, NumberStyles.Integer, CultureInfo.InvariantCulture, out count) || count < 1)
+            {
+                ShowBirthError("Enter a positive whole number of snakes.");
+                return;
+            }
             if (overlay == null) ToggleOverlay();
-            if (overlay != null) overlay.BringSpecies(template);
+            if (overlay != null && !showingShow) overlay.BringSpecies(template, count);
+        }
+
+        private void RefreshRoster()
+        {
+            while (roster.DropDownItems.Count > 0)
+            {
+                ToolStripItem previous = roster.DropDownItems[0];
+                roster.DropDownItems.RemoveAt(0);
+                previous.Dispose();
+            }
+            Snake[] living = overlay == null ? new Snake[0] : overlay.LivingSnakes();
+            roster.Text = "Living snakes (" + living.Length + ")";
+            roster.Enabled = overlay != null;
+            if (living.Length == 0)
+                roster.DropDownItems.Add(new ToolStripMenuItem("No living snakes") { Enabled = false });
+            foreach (Snake snake in living)
+            {
+                long id = snake.Id;
+                string title = "Snake #" + id + " · " + snake.Body.Count + " squares" +
+                    (snake.IsResident ? " · resident" : "");
+                roster.DropDownItems.Add(title, null, delegate { InspectHead(id); });
+            }
         }
 
         private string ShowProfile { get { return Path.Combine(profile, "Show"); } }
@@ -279,6 +322,7 @@ namespace Znake
             resumeShow.Enabled = saved && !showOpen;
             startShow.Enabled = !showOpen;
             regularArena.Enabled = showingShow;
+            birth.Enabled = clearArena.Enabled = !showingShow;
         }
 
         private void StartShow()
@@ -441,9 +485,16 @@ namespace Znake
                 if (panel != null && panel.Bounds.Contains(pointer)) return;
                 Snake snake = overlay.HeadAt(pointer);
                 if (snake == null) return;
-                if (!RegisterManualKeys()) return;
-                overlay.PauseSnake(snake);
-                windowsTaps.Reset();
+                if ((System.Windows.Forms.Control.ModifierKeys & Keys.Shift) != 0)
+                {
+                    if (snake.AgentToken == null && RegisterManualKeys())
+                    {
+                        overlay.PauseSnake(snake);
+                        windowsTaps.Reset();
+                    }
+                    return;
+                }
+                clickedHead = snake.Id;
                 dragPointer = pointer;
                 dragView = overlay.Viewport;
             }
@@ -451,8 +502,16 @@ namespace Znake
             {
                 Point pointer = WindowsDesktop.Pointer();
                 var delta = new Point(pointer.X - dragPointer.X, pointer.Y - dragPointer.Y);
-                overlay.SetViewport(dragView.Value.Drag(delta, Screen.PrimaryScreen.WorkingArea));
-                if ((buttons & leftUp) != 0) dragView = null;
+                if (Math.Abs(delta.X) >= SystemInformation.DragSize.Width ||
+                    Math.Abs(delta.Y) >= SystemInformation.DragSize.Height) clickedHead = null;
+                if (!clickedHead.HasValue)
+                    overlay.SetViewport(dragView.Value.Drag(delta, Screen.PrimaryScreen.WorkingArea));
+                if ((buttons & leftUp) != 0)
+                {
+                    if (clickedHead.HasValue) InspectHead(clickedHead.Value);
+                    clickedHead = null;
+                    dragView = null;
+                }
             }
         }
 
@@ -511,6 +570,19 @@ namespace Znake
                 panel.Close();
                 return;
             }
+            OpenGenePanel();
+        }
+
+        private void InspectHead(long id)
+        {
+            if (overlay == null || !overlay.InspectSnake(id)) return;
+            OpenGenePanel();
+            if (panel != null) panel.Activate();
+        }
+
+        private void OpenGenePanel()
+        {
+            if (panel != null) return;
             if (overlay == null) return;
 
             var window = new GenePanel(overlay, species);
@@ -608,6 +680,7 @@ namespace Znake
             {
                 overlay = null;
                 dragView = null;
+                clickedHead = null;
                 ReleaseManualKeys();
                 if (panel != null) panel.Close();
                 store.Dispose();

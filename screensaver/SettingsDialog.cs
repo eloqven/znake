@@ -12,6 +12,11 @@ namespace Znake
         private bool browserSkin;
         private double? timeScale;
         private readonly CheckBox debug = new CheckBox { Text = "Show debug colors", AutoSize = true };
+        private readonly CheckBox browserBerryAi = new CheckBox { Text = "Browser Berry AI", AutoSize = true };
+        private readonly CheckBox lifelongBond = new CheckBox { Text = "Lifelong family bond", AutoSize = true };
+        private readonly CheckBox babyVision = new CheckBox { Text = "Baby vision circles", AutoSize = true };
+        private readonly CheckBox fallingDamage = new CheckBox { Text = "Falling damage", AutoSize = true };
+        private readonly CheckBox flashFallLanding = new CheckBox { Text = "Flash fall landing", AutoSize = true };
         private readonly TextBox latitude = new TextBox { Width = 85 };
         private readonly TextBox longitude = new TextBox { Width = 85 };
         private readonly DataGridView genes = new DataGridView
@@ -74,7 +79,9 @@ namespace Znake
             footer.Controls.Add(cancel);
             footer.Controls.Add(save);
 
-            content.Controls.Add(debug, 0, 0);
+            var rules = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+            rules.Controls.AddRange(new Control[] { debug, browserBerryAi, lifelongBond, babyVision, fallingDamage, flashFallLanding });
+            content.Controls.Add(rules, 0, 0);
             content.Controls.Add(coordinates, 0, 1);
             content.Controls.Add(help, 0, 2);
             content.Controls.Add(genes, 0, 3);
@@ -89,6 +96,11 @@ namespace Znake
             catch (InvalidDataException error) { settings = new SaverSettings(); status.Text = error.Message; }
             catch (UnauthorizedAccessException error) { settings = new SaverSettings(); status.Text = error.Message; }
             debug.Checked = settings.Debug;
+            browserBerryAi.Checked = settings.BrowserBerryAi;
+            lifelongBond.Checked = settings.LifelongBond;
+            babyVision.Checked = settings.BabyVision;
+            fallingDamage.Checked = settings.FallingDamage;
+            flashFallLanding.Checked = settings.FlashFallLanding;
             browserSkin = settings.BrowserSkin;
             timeScale = settings.TimeScale;
             latitude.Text = Present(settings.Latitude);
@@ -109,7 +121,12 @@ namespace Znake
         private void TrySave()
         {
             genes.EndEdit();
-            var next = new SaverSettings { Debug = debug.Checked, BrowserSkin = browserSkin, TimeScale = timeScale };
+            var next = new SaverSettings
+            {
+                Debug = debug.Checked, BrowserSkin = browserSkin, TimeScale = timeScale,
+                BrowserBerryAi = browserBerryAi.Checked, LifelongBond = lifelongBond.Checked, BabyVision = babyVision.Checked,
+                FallingDamage = fallingDamage.Checked, FlashFallLanding = flashFallLanding.Checked
+            };
             double lat, lon;
             if (!String.IsNullOrWhiteSpace(latitude.Text) || !String.IsNullOrWhiteSpace(longitude.Text))
             {
@@ -125,7 +142,7 @@ namespace Znake
 
             for (int index = 0; index < genes.Rows.Count; index++)
             {
-                Gene gene = (Gene)index;
+                Gene gene = Genome.EditableGenes[index];
                 string raw = Convert.ToString(genes.Rows[index].Cells[1].Value);
                 if (String.IsNullOrWhiteSpace(raw)) continue;
                 double value;

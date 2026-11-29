@@ -122,14 +122,15 @@ namespace Znake
         private static AgentOption Option(World world, Snake snake, int turn, double night)
         {
             Cell head = snake.Body[0];
-            Cell point = head.Move(Cell.Directions[(snake.Heading + turn + 4) % 4]);
+            Cell point = world.MoveDestination(head, (snake.Heading + turn + 4) % 4);
             bool inside = world.Contains(point);
             int layers = inside ? world.JumpHeight(snake, point) : 0;
             return new AgentOption
             {
                 Direction = turn < 0 ? "left" : turn > 0 ? "right" : "forward",
                 Destination = point, Inside = inside,
-                Legal = !snake.Entering || world.Contains(head) || (inside && turn == 0),
+                Legal = world.BrowserBerryRules != null && world.Contains(head)
+                    ? inside && !head.Equals(point) : !snake.Entering || world.Contains(head) || (inside && turn == 0),
                 JumpLayers = layers,
                 Cost = (Math.Abs(turn) + 2 * layers) * snake.ManeuverUnitCost(night),
                 Color = inside ? world.Field.At(point).SensitiveChannels(snake.Skin, snake.Sensitivity) : new Rgb(),

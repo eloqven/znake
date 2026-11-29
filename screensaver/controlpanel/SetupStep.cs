@@ -29,6 +29,9 @@ namespace Znake.ControlPanel
         private readonly NumericUpDown nudSnapshot = new NumericUpDown { Minimum = 1, Maximum = 60, DecimalPlaces = 1, Increment = 0.5m };
         private readonly NumericUpDown nudPace    = new NumericUpDown { Minimum = 0, Maximum = 1000, DecimalPlaces = 1, Increment = 0.1m };
         private readonly ComboBox cmbSpawn       = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90 };
+        private readonly CheckBox chkBrowserBerryAi = new CheckBox { Text = "Browser berry AI", AutoSize = true };
+        private readonly CheckBox chkWrapEdges = new CheckBox { Text = "Wrap edges", AutoSize = true, Checked = true };
+        private readonly CheckBox chkPreferBerryColors = new CheckBox { Text = "Prefer berry colors", AutoSize = true };
         private readonly TextBox txtOutputRoot   = new TextBox { ReadOnly = false };
         private readonly Button  btnBrowseOut    = new Button  { Text = "...", Width = 28 };
         private readonly TextBox txtCliPreview    = new TextBox { ReadOnly = true, Multiline = true, Height = 56, ScrollBars = ScrollBars.Vertical };
@@ -98,6 +101,7 @@ namespace Znake.ControlPanel
             if (cfg.Pace > 0)
                 sb.Append(" --pace " + cfg.Pace.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
             sb.Append(" --spawn " + cfg.SpawnMode);
+            if (!resume && cfg.BrowserBerryRules != null) sb.Append(cfg.BrowserBerryRules.Arguments);
             if (!String.IsNullOrWhiteSpace(cfg.SavedSnakePath))
                 sb.Append(" --saved-snake \"" + cfg.SavedSnakePath + "\"");
             if (!String.IsNullOrWhiteSpace(cfg.BackgroundPath))
@@ -165,6 +169,7 @@ namespace Znake.ControlPanel
             AddRow(layout, row++, "Snapshot (s):", nudSnapshot);
             AddRow(layout, row++, "Pace (0=max):", nudPace);
             AddRow(layout, row++, "Spawn:", cmbSpawn);
+            AddRow(layout, row++, "Steering:", BuildInlineRow(chkBrowserBerryAi, chkWrapEdges, chkPreferBerryColors));
             AddRow(layout, row++, "Output root:", BuildInlineRow(txtOutputRoot, btnBrowseOut));
 
             var previewLabel = new Label { Text = "CLI preview:", AutoSize = true };
@@ -242,6 +247,13 @@ namespace Znake.ControlPanel
             btnBrowseOut.Click   += OnBrowseOutputRoot;
             btnRandomSeed.Click  += OnRandomSeed;
             btnDryRun.Click      += OnDryRun;
+            chkBrowserBerryAi.CheckedChanged += delegate(object sender, EventArgs args)
+            {
+                UpdateBerryOptions();
+                OnFormValueChanged(sender, args);
+            };
+            chkWrapEdges.CheckedChanged += OnFormValueChanged;
+            chkPreferBerryColors.CheckedChanged += OnFormValueChanged;
 
             txtBackground.TextChanged   += OnFormValueChanged;
             cmbZoom.SelectedIndexChanged += OnFormValueChanged;
@@ -440,6 +452,10 @@ namespace Znake.ControlPanel
                 nudSnapshot.Value   = (decimal)cfg.SnapshotSeconds;
                 nudPace.Value       = (decimal)cfg.Pace;
                 SelectSpawn(cfg.SpawnMode);
+                chkBrowserBerryAi.Checked = cfg.BrowserBerryRules != null;
+                chkWrapEdges.Checked = cfg.BrowserBerryRules == null || !cfg.BrowserBerryRules.Walls;
+                chkPreferBerryColors.Checked = cfg.BrowserBerryRules != null && cfg.BrowserBerryRules.PreferBerryColors;
+                UpdateBerryOptions();
                 txtOutputRoot.Text  = cfg.OutputRoot ?? "";
                 RefreshPresetList(null);
                 RefreshCliPreview();
@@ -462,7 +478,18 @@ namespace Znake.ControlPanel
             cfg.SnapshotSeconds = (double)nudSnapshot.Value;
             cfg.Pace            = (double)nudPace.Value;
             cfg.SpawnMode       = cmbSpawn.SelectedItem != null ? cmbSpawn.SelectedItem.ToString() : "edge";
+            cfg.BrowserBerryRules = chkBrowserBerryAi.Checked ? new BrowserBerryOptions
+            {
+                Walls = !chkWrapEdges.Checked,
+                PreferBerryColors = chkPreferBerryColors.Checked
+            } : null;
             cfg.OutputRoot      = txtOutputRoot.Text.Trim();
+        }
+
+        private void UpdateBerryOptions()
+        {
+            chkWrapEdges.Enabled = chkBrowserBerryAi.Checked;
+            chkPreferBerryColors.Enabled = chkBrowserBerryAi.Checked;
         }
 
         private void RefreshCliPreview()

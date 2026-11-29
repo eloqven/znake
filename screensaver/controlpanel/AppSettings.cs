@@ -16,6 +16,7 @@ namespace Znake.ControlPanel
         [DataMember(Name = "snapshotSeconds")] public double SnapshotSeconds = 1;
         [DataMember(Name = "pace")] public double Pace = 0;
         [DataMember(Name = "spawnMode")] public string SpawnMode = "edge";
+        [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
         [DataMember(Name = "outputRoot")] public string OutputRoot = "";
 
         public SetupConfig Clone()
@@ -31,6 +32,11 @@ namespace Znake.ControlPanel
                 SnapshotSeconds = SnapshotSeconds,
                 Pace = Pace,
                 SpawnMode = SpawnMode,
+                BrowserBerryRules = BrowserBerryRules == null ? null : new BrowserBerryOptions
+                {
+                    Walls = BrowserBerryRules.Walls,
+                    PreferBerryColors = BrowserBerryRules.PreferBerryColors
+                },
                 OutputRoot = OutputRoot
             };
         }

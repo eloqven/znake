@@ -209,6 +209,8 @@ namespace Znake
                 snake.Learned == null || snake.Learned.Length != (int)Gene.Count ||
                 snake.Learned.Any(value => !(value >= -1 && value <= 1)) ||
                 snake.Moves < 0 || snake.ConsecutiveMissedMoves < 0 ||
+                (snake.DependentParentId.HasValue && (snake.DependentParentId.Value <= 0 ||
+                    snake.DependentParentId.Value >= world.NextId || snake.DependentParentId.Value == snake.Id)) ||
                 !(snake.HighStressSeconds >= 0 && snake.HighStressSeconds <= Snake.ChronicStressLimit) ||
                 !(snake.RecentStressSpike >= 0 && snake.RecentStressSpike <= 1) ||
                 (world.NextLayerOrder > 0 && (snake.LayerOrder == null ||

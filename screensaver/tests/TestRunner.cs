@@ -12,6 +12,7 @@ namespace Znake.Tests
             {
                 LightTests.Run();
                 SnakeTests.Run();
+                BrowserBerryAiTests.Run();
                 EcologyTests.Run();
                 StateTests.Run();
                 WindowsInputTests.Run();

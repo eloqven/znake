@@ -118,6 +118,7 @@ namespace Znake
                 Cast = world.ShowCastSize,
                 Target = world.ShowGoal,
                 UntilExtinction = world.ShowUntilExtinction,
+                BrowserBerryRules = world.BrowserBerryRules,
                 RunSeconds = runSeconds,
                 TimeScale = settings.TimeScale ?? 1,
                 Genes = settings.Genes == null ? new Dictionary<string, double>() : new Dictionary<string, double>(settings.Genes),
@@ -171,7 +172,7 @@ namespace Znake
                     Resident = snake.IsResident,
                     Entering = snake.Entering,
                     Heading = snake.Heading,
-                    VisionRadius = snake.EffectiveGene(Gene.VisionRadius, night),
+                    VisionRadius = world.BrowserBerryRules == null ? snake.EffectiveGene(Gene.VisionRadius, night) : 100,
                     Red = Byte(snake.Skin.R),
                     Green = Byte(snake.Skin.G),
                     Blue = Byte(snake.Skin.B),
@@ -250,6 +251,7 @@ namespace Znake
         [DataMember(Name = "cast")] public int Cast;
         [DataMember(Name = "target")] public long Target;
         [DataMember(Name = "untilExtinction", EmitDefaultValue = false)] public bool UntilExtinction;
+        [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
         [DataMember(Name = "runSeconds", EmitDefaultValue = false)] public double RunSeconds;
         [DataMember(Name = "timeScale")] public double TimeScale;
         [DataMember(Name = "genes")] public Dictionary<string, double> Genes;

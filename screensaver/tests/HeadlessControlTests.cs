@@ -21,6 +21,32 @@ namespace Znake.Tests
             ZeroResidentNoRespawnShowCheckpointsCleanly();
             ExtinctionStillHatchesAndIgnoresMoveTargets();
             ExtinctionRunResumesFromItsReplayOffset();
+            BrowserBerryOptionsSurviveResume();
+        }
+
+        private static void BrowserBerryOptionsSurviveResume()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "Znake-browser-ai-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string background = Path.Combine(folder, "background.png");
+                WriteSolidPng(background, 160, 120, Color.Black);
+                int fresh = Znake.Headless.Program.Run(new[]
+                {
+                    "--folder", folder, "--background", background, "--cast", "1", "--square", "8",
+                    "--saved-snake", Path.Combine(folder, "none.json"),
+                    "--spawn", "random", "--seconds", "0.16", "--no-replay", "--browser-berry-ai", "--no-wrap", "--prefer-berry-colors"
+                });
+                TestRunner.Check(fresh == 0 && File.ReadAllText(Path.Combine(folder, "run.ps1")).Contains(
+                    "--browser-berry-ai --no-wrap --prefer-berry-colors"), "Headless start records the selected AI options");
+                int resumed = Znake.Headless.Program.Run(new[] { "--folder", folder, "--resume", "--seconds", "0.32", "--no-replay" });
+                var progress = JsonFiles.Read<Znake.Headless.ProgressRecord>(Path.Combine(folder, "progress.json"), false);
+                TestRunner.Check(resumed == 0 && progress.Steps == 4 && progress.BrowserBerryRules != null &&
+                    progress.BrowserBerryRules.Walls && progress.BrowserBerryRules.PreferBerryColors,
+                    "The runner restores the original AI options on checkpoint resume");
+            }
+            finally { Directory.Delete(folder, true); }
         }
 
         private static void ExtinctionStillHatchesAndIgnoresMoveTargets()

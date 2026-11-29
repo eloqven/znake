@@ -125,6 +125,16 @@ namespace Znake.Tests
                 "CLI arg: no unknown --duration/--output flags");
             string dry = Znake.ControlPanel.SetupStep.BuildRunnerArgs(settings.Setup, null, null, false, true);
             TestRunner.Check(dry.StartsWith("--validate-only "), "CLI arg: dry run uses --validate-only");
+            TestRunner.Check(!args.Contains("--browser-berry-ai"), "Browser berry AI is off by default");
+            settings.Setup.BrowserBerryRules = new BrowserBerryOptions { Walls = true, PreferBerryColors = true };
+            var withBrowser = settings.Setup.Clone();
+            settings.Setup.BrowserBerryRules.Walls = false;
+            string browser = Znake.ControlPanel.SetupStep.BuildRunnerArgs(withBrowser, null, null, false, false);
+            TestRunner.Check(browser.Contains("--browser-berry-ai --no-wrap --prefer-berry-colors"),
+                "The saved setup supplies all checked options at launch");
+            string resume = Znake.ControlPanel.SetupStep.BuildRunnerArgs(withBrowser, null, null, true, false);
+            TestRunner.Check(resume.Contains("--resume") && !resume.Contains("--browser-berry-ai"),
+                "Resuming lets the checkpoint determine the AI mode");
         }
 
         private static void SetupConfigNormalize()

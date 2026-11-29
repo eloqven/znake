@@ -14,7 +14,7 @@ namespace Znake
         Learning, LearningOffset, SelfFeeding, ManeuverCost, StressSmoothing,
         BirthColorFeed, BirthColorGradient, VisionRadius, LengthComfort, FruitInheritance, SquareRecovery,
         FruitSurge, MissedMoveStress, StressJerk, MovementDrive, TailGrowthWindow, TailGrowthCost,
-        MovementCostMultiplier, Count
+        MovementCostMultiplier, FoodSeeking, Adventure, Count
     }
 
     [DataContract]

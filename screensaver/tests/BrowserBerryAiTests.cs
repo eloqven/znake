@@ -1,0 +1,177 @@
+using System;
+using System.Collections.Generic;
+
+namespace Znake.Tests
+{
+    internal static class BrowserBerryAiTests
+    {
+        internal static void Run()
+        {
+            AdultsSeekAcrossTheBoard();
+            WrapAffectsBothTargetAndMove();
+            ChildrenUseAdventureAndBecomeIndependent();
+            HatchingStartsADependentChild();
+            BerryColorsAreAnOptionalPreference();
+            CollisionRiskBreaksATargetTie();
+            OpenSpaceAndSnakeColorsGuideWandering();
+        }
+
+        private static void AdultsSeekAcrossTheBoard()
+        {
+            var north = new Cell(8, 2);
+            var east = new Cell(19, 8);
+            World world = Arena(new Cell(8, 8));
+            Snake snake = world.Snakes[0];
+            AddBerry(world, north, snake.Skin);
+            AddBerry(world, east, snake.Skin);
+            AddStationary(world, new Cell(8, 6), snake.Skin);
+            TestRunner.Check(!world.FindVisibleFruit(snake.Body[0], 5, snake).HasValue,
+                "The existing five-square vision finds neither distant berry");
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Body[0].Equals(new Cell(8, 7)),
+                "Browser AI chases the nearest berry beyond five squares through another snake");
+
+            world = Arena(new Cell(8, 8));
+            snake = world.Snakes[0];
+            snake.Genes[Gene.FoodSeeking] = 1;
+            AddBerry(world, north, snake.Skin);
+            AddBerry(world, east, snake.Skin);
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Body[0].Equals(new Cell(9, 8)), "Positive food seeking can select the farthest berry");
+
+            world = Arena(new Cell(8, 8));
+            snake = world.Snakes[0];
+            snake.Genes[Gene.FoodSeeking] = -1;
+            AddBerry(world, new Cell(8, 7), snake.Skin);
+            AddBerry(world, new Cell(9, 8), snake.Skin);
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Body[0].Equals(new Cell(8, 9)), "Negative 100 percent food seeking avoids nearby berries");
+        }
+
+        private static void WrapAffectsBothTargetAndMove()
+        {
+            foreach (bool walls in new[] { false, true })
+            {
+                World world = Arena(new Cell(0, 10), 1);
+                world.BrowserBerryRules.Walls = walls;
+                Snake snake = world.Snakes[0];
+                AddBerry(world, new Cell(23, 10), snake.Skin);
+                AddBerry(world, new Cell(0, 16), snake.Skin);
+                MoveOnce(world, snake);
+                Cell destination = walls ? new Cell(0, 11) : new Cell(23, 10);
+                TestRunner.Check(snake.Body[0].Equals(destination),
+                    walls ? "Walls use unwrapped nearest-berry distance" : "A wrap-nearest berry is eaten across the boundary");
+            }
+        }
+
+        private static void ChildrenUseAdventureAndBecomeIndependent()
+        {
+            World world = Arena(new Cell(10, 8));
+            Snake child = world.Snakes[0];
+            Snake parent = AddStationary(world, new Cell(18, 8), child.Skin);
+            child.DependentParentId = parent.Id;
+            AddBerry(world, new Cell(10, 2), child.Skin);
+            MoveOnce(world, child);
+            TestRunner.Check(child.Body[0].Equals(new Cell(11, 8)), "A dependent follows its parent when berries lie beyond five cells");
+            child.Genes[Gene.Adventure] = 1;
+            MoveOnce(world, child);
+            TestRunner.Check(child.Body[0].Equals(new Cell(11, 7)), "Adventure expands the child's foraging radius");
+
+            child.Genes[Gene.Adventure] = 0;
+            child.Body.Add(new Cell(11, 8));
+            child.LayerOrder.Add(world.NewLayerOrder());
+            MoveOnce(world, child);
+            TestRunner.Check(child.DependentParentId == null && child.Body[0].Y == 6,
+                "Outgrowing a parent permanently restores board-wide targeting");
+        }
+
+        private static void HatchingStartsADependentChild()
+        {
+            World world = Arena(new Cell(8, 8));
+            Snake parent = world.Snakes[0];
+            parent.AgentToken = "parent";
+            var clock = new DateTimeOffset(2026, 11, 28, 0, 0, 0, TimeSpan.Zero);
+            world.Eggs = new Dictionary<long, Egg> { { parent.Id, new Egg
+            {
+                Position = parent.Body[0], Parent = SpeciesTemplate.FromSnake(parent), DueUtcTicks = clock.UtcTicks
+            } } };
+            world.Step(ColorGrid.Uniform(world.Width, world.Height, parent.Skin), 0, clock);
+            TestRunner.Check(world.Snakes.Count == 2 && world.Snakes[1].DependentParentId == parent.Id,
+                "A hatchling begins dependent when it hatches with its living parent");
+        }
+
+        private static void BerryColorsAreAnOptionalPreference()
+        {
+            foreach (bool prefer in new[] { false, true })
+            {
+                World world = Arena(new Cell(8, 8));
+                world.BrowserBerryRules.PreferBerryColors = prefer;
+                Snake snake = world.Snakes[0];
+                AddBerry(world, new Cell(8, 2), new Rgb(1, 1, 1));
+                AddBerry(world, new Cell(15, 8), snake.Skin);
+                MoveOnce(world, snake);
+                TestRunner.Check(snake.Body[0].Equals(prefer ? new Cell(9, 8) : new Cell(8, 7)),
+                    "Berry color changes target selection only with the preference enabled");
+            }
+        }
+
+        private static void CollisionRiskBreaksATargetTie()
+        {
+            World world = Arena(new Cell(8, 8));
+            Snake snake = world.Snakes[0];
+            AddBerry(world, new Cell(12, 4), snake.Skin);
+            Snake obstacle = AddStationary(world, new Cell(9, 8), new Rgb(1, 1, 1));
+            obstacle.Body.Add(new Cell(10, 8));
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Body[0].Equals(new Cell(8, 7)), "Browser scoring favors the safer of two equally short moves");
+        }
+
+        private static void OpenSpaceAndSnakeColorsGuideWandering()
+        {
+            World world = Arena(new Cell(0, 1), 1);
+            world.BrowserBerryRules.Walls = true;
+            Snake snake = world.Snakes[0];
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Body[0].Equals(new Cell(1, 1)), "Open space draws a snake away from the wall without a target");
+
+            foreach (bool matching in new[] { true, false })
+            {
+                world = Arena(new Cell(8, 8));
+                snake = world.Snakes[0];
+                AddStationary(world, new Cell(8, 5), matching ? snake.Skin : new Rgb(1, 1, 1));
+                MoveOnce(world, snake);
+                TestRunner.Check((snake.Body[0].Y == 7) == matching, "Other snake colors attract or repel independently of berry color preference");
+            }
+        }
+
+        private static World Arena(Cell head, int heading = 0)
+        {
+            var world = new World(24, 20, 42, null, 8) { BrowserBerryRules = new BrowserBerryOptions() };
+            world.Snakes[0] = new Snake(world.Snakes[0].Id, true, new Genome(), new Rgb(0, 0, 0),
+                new List<Cell> { head }, heading);
+            return world;
+        }
+
+        private static Snake AddStationary(World world, Cell head, Rgb skin)
+        {
+            var snake = new Snake(world.NewId(), false, new Genome(), skin, new List<Cell> { head }, 0)
+                { AgentToken = "stationary" };
+            world.Snakes.Add(snake);
+            return snake;
+        }
+
+        private static void AddBerry(World world, Cell point, Rgb tone)
+        {
+            var vine = new Vine(world.NewId(), new Genome(), tone);
+            world.Vines.Add(vine);
+            world.Fruits.Add(new Fruit(world.NewId(), vine, point, 60));
+        }
+
+        private static void MoveOnce(World world, Snake snake)
+        {
+            snake.Speed = 1;
+            snake.Motion = 0.99;
+            world.Step(ColorGrid.Uniform(world.Width, world.Height, snake.Skin), 0);
+        }
+    }
+}

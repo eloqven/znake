@@ -11,15 +11,15 @@ namespace Znake
 
         public int? ReturnHeading(World world, Cell head, int heading)
         {
-            int distance = World.FoodDistance(head, Position);
+            int distance = world.BoardDistance(head, Position);
             if (distance == 0) return null;
             int? sidestep = null;
             for (int turn = -1; turn <= 1; turn++)
             {
                 int nextHeading = (heading + turn + 4) % 4;
-                Cell next = head.Move(Cell.Directions[nextHeading]);
+                Cell next = world.MoveDestination(head, nextHeading);
                 if (!world.Contains(next)) continue;
-                if (World.FoodDistance(next, Position) < distance) return nextHeading;
+                if (world.BoardDistance(next, Position) < distance) return nextHeading;
                 if (turn != 0 && !sidestep.HasValue) sidestep = nextHeading;
             }
             return sidestep;

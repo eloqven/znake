@@ -284,6 +284,8 @@ namespace Znake
                 case Gene.TailGrowthWindow: return "Maximum stress as a share of capacity while waiting to grow a tail square. 10% requires at least 90% calm.";
                 case Gene.TailGrowthCost: return "Stress paid for a calm-growth square. Starts at Tail Relief and uses the same formula.";
                 case Gene.MovementCostMultiplier: return "Scales turn and jump costs. 1 keeps the standard curve. Each square below five multiplies the cost by 0.4.";
+                case Gene.FoodSeeking: return "In Browser berry AI, 0 targets the nearest berry, 1 favors the farthest, and -1 suppresses food seeking.";
+                case Gene.Adventure: return "In Browser berry AI, scales a hatchling's five-square foraging radius while it follows a parent.";
                 default: return "";
             }
         }

@@ -20,6 +20,7 @@ namespace Znake.Headless
         [DataMember(Name = "show")] public string Show;
         [DataMember(Name = "status")] public string Status;
         [DataMember(Name = "untilExtinction", EmitDefaultValue = false)] public bool UntilExtinction;
+        [DataMember(Name = "browserBerryAi", EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules;
         [DataMember(Name = "stopFile", EmitDefaultValue = false)] public string StopFile;
         [DataMember(Name = "startedUtc")] public string StartedUtc;
         [DataMember(Name = "updatedUtc")] public string UpdatedUtc;
@@ -89,6 +90,7 @@ namespace Znake.Headless
             uint seed = 20261127;
             bool replay = true, resume = false, validateOnly = false, untilExtinction = false;
             bool secondsSet = false, castSet = false, squareSet = false, spawnSet = false;
+            bool browserBerryAi = false, noWrap = false, preferBerryColors = false;
 
             try
             {
@@ -114,6 +116,9 @@ namespace Znake.Headless
                         case "--spawn": spawn = Next(args, ref index).ToLowerInvariant(); spawnSet = true; break;
                         case "--resume": resume = true; break;
                         case "--until-extinction": untilExtinction = true; break;
+                        case "--browser-berry-ai": browserBerryAi = true; break;
+                        case "--no-wrap": noWrap = true; break;
+                        case "--prefer-berry-colors": preferBerryColors = true; break;
                         case "--validate-only": validateOnly = true; break;
                         case "--no-replay": replay = false; break;
                         default:
@@ -137,6 +142,11 @@ namespace Znake.Headless
                 statusEvery <= 0 || pace < 0 || hold <= 0 || fps <= 0)
             {
                 Console.Error.WriteLine("Numeric arguments must be positive (and --pace >= 0).");
+                return 2;
+            }
+            if (!browserBerryAi && (noWrap || preferBerryColors))
+            {
+                Console.Error.WriteLine("--no-wrap and --prefer-berry-colors require --browser-berry-ai.");
                 return 2;
             }
 
@@ -349,6 +359,8 @@ namespace Znake.Headless
                         else
                         {
                             world = new World(grid.Width, grid.Height, seed, settings.BirthOverrides(), square);
+                            if (browserBerryAi)
+                                world.BrowserBerryRules = new BrowserBerryOptions { Walls = noWrap, PreferBerryColors = preferBerryColors };
                             Snake savedSnake = LoadSavedSnake(savedSnakePath);
                             if (savedSnake != null)
                                 AdoptSavedSnake(world, savedSnake);
@@ -368,9 +380,9 @@ namespace Znake.Headless
                                 " pace " + (pace > 0 ? pace.ToString("0.###", CultureInfo.InvariantCulture) + "x" : "unlimited"));
                             WriteRunInfo(folder, background, seconds, totalSteps, gameClockStart, world.Snakes.Count,
                                 seed, square, grid.Width, grid.Height, snapshot, progress, statusEvery, pace,
-                                spawn, savedSnakePath, untilExtinction);
+                                spawn, savedSnakePath, untilExtinction, world.BrowserBerryRules);
                             WriteScripts(folder, replayExe, mp4, background, seconds, cast, square, seed, snapshot, progress,
-                                statusEvery, pace, spawn, hold, fps, savedSnakePath, untilExtinction);
+                                statusEvery, pace, spawn, hold, fps, savedSnakePath, untilExtinction, world.BrowserBerryRules);
                         }
 
                         double lastNight = Daylight.NightAt(gameClockStart.AddSeconds(gameSeconds), null, null);
@@ -668,6 +680,7 @@ namespace Znake.Headless
                 Show = Path.GetFileName(folder),
                 Status = state,
                 UntilExtinction = world.ShowUntilExtinction,
+                BrowserBerryRules = world.BrowserBerryRules,
                 StopFile = stopFile,
                 StartedUtc = startedUtc,
                 UpdatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
@@ -744,7 +757,7 @@ namespace Znake.Headless
         private static void WriteRunInfo(string folder, string background, double seconds,
             long totalSteps, DateTimeOffset gameClockStart, int cast, uint seed, int square,
             int width, int height, double snapshot, double progress, double statusEvery, double pace,
-            string spawn, string savedSnakePath, bool untilExtinction)
+            string spawn, string savedSnakePath, bool untilExtinction, BrowserBerryOptions browserOptions)
         {
             string[] lines =
             {
@@ -758,6 +771,9 @@ namespace Znake.Headless
                 "seed=" + seed.ToString(CultureInfo.InvariantCulture),
                 "square=" + square.ToString(CultureInfo.InvariantCulture),
                 "spawn=" + spawn,
+                "browserBerryAi=" + (browserOptions == null ? "false" : "true"),
+                "wrapEdges=" + (browserOptions != null && !browserOptions.Walls ? "true" : "false"),
+                "preferBerryColors=" + (browserOptions != null && browserOptions.PreferBerryColors ? "true" : "false"),
                 "grid=" + width.ToString(CultureInfo.InvariantCulture) + "x" +
                     height.ToString(CultureInfo.InvariantCulture),
                 "snapshotSeconds=" + snapshot.ToString(CultureInfo.InvariantCulture),
@@ -774,7 +790,8 @@ namespace Znake.Headless
 
         private static void WriteScripts(string folder, string replayExe, string mp4, string background, double seconds,
             int cast, int square, uint seed, double snapshot, double progress, double statusEvery,
-            double pace, string spawn, double hold, double fps, string savedSnakePath, bool untilExtinction)
+            double pace, string spawn, double hold, double fps, string savedSnakePath, bool untilExtinction,
+            BrowserBerryOptions browserOptions)
         {
             string replay =
                 "$ErrorActionPreference = 'Stop'" + Environment.NewLine +
@@ -800,6 +817,7 @@ namespace Znake.Headless
                 " --square " + square.ToString(CultureInfo.InvariantCulture) +
                 " --seed " + seed.ToString(CultureInfo.InvariantCulture) +
                 " --spawn " + spawn +
+                (browserOptions != null && !untilExtinction ? browserOptions.Arguments : "") +
                 " --snapshot " + snapshot.ToString(CultureInfo.InvariantCulture) +
                 " --progress " + progress.ToString(CultureInfo.InvariantCulture) +
                 " --status " + statusEvery.ToString(CultureInfo.InvariantCulture) +

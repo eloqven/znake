@@ -65,6 +65,7 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public bool Entering;
         [DataMember(EmitDefaultValue = false)] public bool StaysInArena;
         [DataMember(EmitDefaultValue = false)] public bool LaidEggAtLength;
+        [DataMember(EmitDefaultValue = false)] public long? DependentParentId;
         [DataMember(EmitDefaultValue = false)] public double? SplitHeadOpacity;
         [DataMember(EmitDefaultValue = false)] public double? SplitTailOpacity;
         [DataMember(EmitDefaultValue = false)] public double? IdleColorSeconds;
@@ -133,7 +134,8 @@ namespace Znake
         {
             return gene > Gene.Length13 && gene != Gene.LearningOffset && gene != Gene.NightBoost &&
                 gene != Gene.VisionRadius && gene != Gene.MovementDrive &&
-                gene != Gene.TailGrowthWindow && gene != Gene.MovementCostMultiplier;
+                gene != Gene.TailGrowthWindow && gene != Gene.MovementCostMultiplier &&
+                gene != Gene.FoodSeeking && gene != Gene.Adventure;
         }
 
         internal double ManeuverUnitCost(double night, bool track = false)
@@ -493,8 +495,8 @@ namespace Znake
             Motion += Math.Max(Speed, drive) * seconds;
             if (manual != null && manual.Boost && !paused)
             {
-                Cell destination = Body[0].Move(Cell.Directions[ManualHeading(manual)]);
-                if (field.Contains(destination) && !habitat.IsOccupied(destination))
+                Cell destination = MoveDestination(habitat, ManualHeading(manual));
+                if (field.Contains(destination) && (habitat == null || !habitat.IsOccupied(destination)))
                     Motion += (2.8 + cruise) * Numbers.Unit(Express(Gene.Sprint, night)) * seconds;
             }
             if (manual != null && manual.SingleMove) Motion = 1;
@@ -517,8 +519,10 @@ namespace Znake
                     missed++;
                     continue;
                 }
-                Cell head = Body[0].Move(Cell.Directions[next]);
-                if ((IsResident || StaysInArena) && !field.Contains(head))
+                Cell head = MoveDestination(habitat, next);
+                bool browserArena = habitat != null && habitat.BrowserBerryRules != null && field.Contains(Body[0]);
+                if (((IsResident || StaysInArena || browserArena) && !field.Contains(head)) ||
+                    (browserArena && head.Equals(Body[0])))
                 {
                     missed++;
                     continue;
@@ -762,6 +766,11 @@ namespace Znake
                 flickerWon = false;
                 return nestHeading.Value;
             }
+            if (habitat != null && habitat.BrowserBerryRules != null)
+            {
+                flickerWon = false;
+                return BrowserBerryAi.ChooseHeading(habitat, this, random, canReverse);
+            }
             if (habitat != null)
             {
                 int jerk = TryStressJerk(field, habitat, night, random);
@@ -822,6 +831,11 @@ namespace Znake
             }
             flickerWon = selected != withoutFlicker;
             return selected;
+        }
+
+        private Cell MoveDestination(World habitat, int heading)
+        {
+            return habitat == null ? Body[0].Move(Cell.Directions[heading]) : habitat.MoveDestination(Body[0], heading);
         }
 
         private int TryStressJerk(ColorField field, World habitat, double night, SaverRandom random)

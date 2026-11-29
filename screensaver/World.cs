@@ -39,6 +39,7 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public bool ShowNoRespawn;
         [DataMember(EmitDefaultValue = false)] public bool ShowUntilExtinction;
         [DataMember(EmitDefaultValue = false)] public long ShowLogOffset = 0;
+        [DataMember(EmitDefaultValue = false)] public BrowserBerryOptions BrowserBerryRules = null;
 
         private ColorGrid previousDesktop;
         private DateTimeOffset? eggClock;
@@ -87,6 +88,23 @@ namespace Znake
 
         public bool Contains(Cell point) { return point.X >= 0 && point.X < Width && point.Y >= 0 && point.Y < Height; }
 
+        internal Cell MoveDestination(Cell point, int heading)
+        {
+            Cell next = point.Move(Cell.Directions[heading]);
+            if (BrowserBerryRules == null || BrowserBerryRules.Walls || !Contains(point) || Contains(next)) return next;
+            int x = next.X < 0 ? Width - 1 : next.X >= Width ? 0 : next.X;
+            int y = next.Y < 0 ? Height - 1 : next.Y >= Height ? 0 : next.Y;
+            return new Cell(x, y);
+        }
+
+        internal int BoardDistance(Cell first, Cell second)
+        {
+            if (BrowserBerryRules == null || BrowserBerryRules.Walls || !Contains(first) || !Contains(second))
+                return FoodDistance(first, second);
+            int dx = Math.Abs(first.X - second.X), dy = Math.Abs(first.Y - second.Y);
+            return Math.Min(dx, Width - dx) + Math.Min(dy, Height - dy);
+        }
+
         public void Step(ColorGrid desktop, double night, DateTimeOffset? now = null,
             double? latitude = null, double? longitude = null)
         {
@@ -116,7 +134,7 @@ namespace Znake
             }
 
             Snake[] active = Snakes.ToArray();
-            CollectReadyEggs();
+            CollectReadyEggs(random);
             Snake selected = ManualSnake;
             foreach (Snake snake in active)
             {
@@ -125,7 +143,8 @@ namespace Znake
                 long moves = snake.Moves;
                 snake.Advance(Field, night, seconds, random,
                     point => Stamp(snake, point, night, random),
-                    point => Arrive(snake, point, night), habitat, steering);
+                    point => Arrive(snake, point, night, random), habitat, steering);
+                if (snake.DependentParentId.HasValue) DependentParent(snake);
                 if (ShowActive) ShowMoves += snake.Moves - moves;
                 if (steering == null || !steering.Paused) LayEgg(snake);
 
@@ -160,7 +179,8 @@ namespace Znake
             long moves = snake.Moves;
             snake.Advance(Field, night, StepSeconds, random,
                 point => Stamp(snake, point, night, random),
-                point => Arrive(snake, point, night), this, control);
+                point => Arrive(snake, point, night, random), this, control);
+            if (snake.DependentParentId.HasValue) DependentParent(snake);
             if (ShowActive) ShowMoves += snake.Moves - moves;
             LayEgg(snake);
             RandomState = random.State;
@@ -354,12 +374,12 @@ namespace Znake
             throw new InvalidOperationException("The show cannot find another distinct entry position.");
         }
 
-        private void Arrive(Snake snake, Cell point, double night)
+        private void Arrive(Snake snake, Cell point, double night, SaverRandom random)
         {
             Ecology.Eat(this, snake, point, night);
             Egg egg;
             if (Eggs != null && Eggs.TryGetValue(snake.Id, out egg) && EggReady(egg) && point.Equals(egg.Position))
-                Hatch(snake.Id, egg, snake.Heading);
+                Hatch(snake.Id, egg, snake, random);
         }
 
         internal bool BiteTail(double night, bool browserSkin)
@@ -367,7 +387,7 @@ namespace Znake
             Snake parent = ManualSnake;
             if (WidgetSquare == 0 || parent == null || parent.Body.Count < 2)
                 return false;
-            Cell target = parent.Body[0].Move(Cell.Directions[parent.ManualHeading(Manual)]);
+            Cell target = MoveDestination(parent.Body[0], parent.ManualHeading(Manual));
             if (!Contains(target)) return false;
             int cut = parent.Body.FindLastIndex(point => point.Equals(target));
             if (cut < 1) return false;
@@ -465,7 +485,7 @@ namespace Znake
                 ? egg.ReturnHeading(this, parent.Body[0], parent.Heading) : null;
         }
 
-        private void CollectReadyEggs()
+        private void CollectReadyEggs(SaverRandom random)
         {
             if (Eggs == null || Eggs.Count == 0) return;
             foreach (var entry in Eggs.Where(item => EggReady(item.Value)).ToArray())
@@ -473,17 +493,31 @@ namespace Znake
                 Egg egg = entry.Value;
                 Snake parent = Snakes.Find(snake => snake.Id == entry.Key);
                 if (parent == null || parent.Body[0].Equals(egg.Position))
-                    Hatch(entry.Key, egg, parent == null ? 0 : parent.Heading);
+                    Hatch(entry.Key, egg, parent, random);
             }
         }
 
-        private void Hatch(long parentId, Egg egg, int heading)
+        private void Hatch(long parentId, Egg egg, Snake parent, SaverRandom random)
         {
             var baby = new Snake(NewId(), false, egg.Parent.Genes.Copy(), egg.Parent.BirthColor,
-                new List<Cell> { egg.Position }, heading) { MutatedChannels = egg.Parent.Channels };
+                new List<Cell> { egg.Position }, parent == null ? 0 : parent.Heading) { MutatedChannels = egg.Parent.Channels };
+            if (BrowserBerryRules != null)
+            {
+                if (parent != null) baby.DependentParentId = parent.Id;
+                BrowserBerryAi.MutateHatchlingGenes(baby.Genes, random);
+            }
             PlaceInitialLayers(baby);
             Snakes.Add(baby);
             Eggs.Remove(parentId);
+        }
+
+        internal Snake DependentParent(Snake child)
+        {
+            if (!child.DependentParentId.HasValue) return null;
+            Snake parent = Snakes.Find(snake => snake.Id == child.DependentParentId.Value);
+            if (parent != null && child.Body.Count <= parent.Body.Count) return parent;
+            child.DependentParentId = null;
+            return null;
         }
 
         internal void SampleField(ColorGrid desktop, double night)

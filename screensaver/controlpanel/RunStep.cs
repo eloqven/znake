@@ -100,7 +100,7 @@ namespace Znake.ControlPanel
             if (settings.Setup.SimulationDevice == "gpu")
             {
                 CancelCountdown();
-                lblState.Text = SimulationProbe.DefaultAdapter + ": " + SimulationProbe.GpuUnavailable;
+                lblState.Text = "GPU gameplay is unavailable. Choose CPU in Setup to start or resume.";
                 return;
             }
 

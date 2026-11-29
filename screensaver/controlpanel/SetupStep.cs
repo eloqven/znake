@@ -1,7 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace Znake.ControlPanel
@@ -11,6 +13,7 @@ namespace Znake.ControlPanel
     /// </summary>
     internal sealed class SetupStep : UserControl
     {
+        private const string CpuRunInstruction = "Choose CPU to run a simulation.";
         private AppSettings settings;
         private readonly PresetStore presets;
         private bool suppressEvents;
@@ -38,9 +41,14 @@ namespace Znake.ControlPanel
         private readonly CheckBox chkFlashFallLanding = new CheckBox { Text = "Flash fall landing", AutoSize = true };
         private readonly TextBox txtOutputRoot   = new TextBox { ReadOnly = false };
         private readonly Button  btnBrowseOut    = new Button  { Text = "...", Width = 28 };
-        private readonly TextBox txtCliPreview    = new TextBox { ReadOnly = true, Multiline = true, Height = 56, ScrollBars = ScrollBars.Vertical };
+        private readonly TextBox txtCliPreview    = new TextBox { ReadOnly = true, Multiline = true, Height = 56, ScrollBars = ScrollBars.Vertical, Anchor = AnchorStyles.Left | AnchorStyles.Right };
         private readonly Button  btnDryRun        = new Button  { Text = "Dry Run" };
         private readonly Label   lblDryResult     = new Label   { Text = "", AutoSize = true };
+        private readonly TextBox txtGpuReport = new TextBox
+        {
+            AccessibleName = "GPU probe report", ReadOnly = true, Multiline = true, Height = 112,
+            ScrollBars = ScrollBars.Vertical, Anchor = AnchorStyles.Left | AnchorStyles.Right, Visible = false
+        };
 
         // preset sidebar
         private readonly ListBox lstPresets       = new ListBox { Width = 160 };
@@ -127,6 +135,11 @@ namespace Znake.ControlPanel
             return sb.ToString();
         }
 
+        internal static string BuildDiagnosticArgs(SetupConfig cfg)
+        {
+            return cfg.SimulationDevice == "gpu" ? "--probe-gpu" : BuildRunnerArgs(cfg, null, null, false, true);
+        }
+
         // ── Build UI ─────────────────────────────────────────────────────────
 
         private void Build()
@@ -195,6 +208,7 @@ namespace Znake.ControlPanel
             var dryRow = BuildInlineRow(btnDryRun, lblDryResult);
             layout.Controls.Add(new Label(), 0, row);
             layout.Controls.Add(dryRow, 1, row);
+            layout.Controls.Add(txtGpuReport, 1, row + 1);
 
             panel.Controls.Add(layout);
             return panel;
@@ -337,59 +351,66 @@ namespace Znake.ControlPanel
             nudSeed.Value = (decimal)(uint)rng.Next(0, int.MaxValue);
         }
 
-        private void OnDryRun(object sender, EventArgs e)
+        private async void OnDryRun(object sender, EventArgs e)
         {
             PersistToSettings();
-            lblDryResult.Text = "Running…";
+            bool probeGpu = settings.Setup.SimulationDevice == "gpu";
+            string args = BuildDiagnosticArgs(settings.Setup);
+            lblDryResult.Text = probeGpu ? "Probing GPU…" : "Running…";
             lblDryResult.ForeColor = Color.Gray;
             btnDryRun.Enabled = false;
+            txtGpuReport.Hide();
 
-            string runner = settings.ResolveRunnerExe();
-            string args = BuildRunnerArgs(settings.Setup, null, null, false, true);
-
-            var psi = new System.Diagnostics.ProcessStartInfo(runner, args)
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-            var stderr = new StringBuilder();
-            var proc = new System.Diagnostics.Process { StartInfo = psi, EnableRaisingEvents = true };
-            proc.ErrorDataReceived += delegate(object s2, System.Diagnostics.DataReceivedEventArgs e2)
-            {
-                if (e2.Data != null) stderr.AppendLine(e2.Data);
-            };
-            proc.Exited += delegate(object s2, EventArgs e2)
-            {
-                int code = proc.ExitCode;
-                string err = stderr.ToString().Trim();
-                proc.Dispose();
-                if (InvokeRequired)
-                    BeginInvoke(new Action(delegate() { SetDryResult(code == 0, err); }));
-                else
-                    SetDryResult(code == 0, err);
-            };
             try
             {
-                proc.Start();
-                proc.BeginOutputReadLine();
-                proc.BeginErrorReadLine();
+                var start = new ProcessStartInfo(settings.ResolveRunnerExe(), args)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var proc = Process.Start(start))
+                {
+                    var error = proc.StandardError.ReadToEndAsync();
+                    var output = probeGpu ? proc.StandardOutput.ReadToEndAsync() : null;
+                    Task readOutput = (Task)output ?? proc.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+                    await Task.WhenAll(readOutput, error);
+                    await Task.Run(() => proc.WaitForExit());
+                    if (!IsDisposed && args == BuildDiagnosticArgs(settings.Setup))
+                    {
+                        bool passed = proc.ExitCode == 0;
+                        string detail = passed ? null : error.Result.Trim();
+                        if (passed && probeGpu)
+                        {
+                            string report = output.Result.Trim();
+                            passed = report.Length > 0;
+                            detail = passed
+                                ? "Hardware probe passed. " + CpuRunInstruction
+                                : "The runner returned an empty GPU probe report.";
+                            txtGpuReport.Text = report.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+                            txtGpuReport.Visible = passed;
+                        }
+                        SetDryResult(passed, detail);
+                    }
+                }
             }
             catch (Exception ex)
             {
-                btnDryRun.Enabled = true;
-                lblDryResult.Text = "Error: " + ex.Message;
-                lblDryResult.ForeColor = Color.Red;
+                if (!IsDisposed && args == BuildDiagnosticArgs(settings.Setup))
+                    SetDryResult(false, ex.Message);
+            }
+            finally
+            {
+                if (!IsDisposed) btnDryRun.Enabled = true;
             }
         }
 
         private void SetDryResult(bool ok, string detail)
         {
-            btnDryRun.Enabled = true;
             if (ok)
             {
-                lblDryResult.Text = "✓ PASS";
+                lblDryResult.Text = String.IsNullOrEmpty(detail) ? "✓ PASS" : detail;
                 lblDryResult.ForeColor = Color.FromArgb(32, 160, 96);
             }
             else
@@ -527,7 +548,13 @@ namespace Znake.ControlPanel
 
         private void RefreshCliPreview()
         {
-            txtCliPreview.Text = "ZnakeHeadless.exe " + BuildRunnerArgs("<output>", "<stop-file>");
+            bool probeGpu = settings.Setup.SimulationDevice == "gpu";
+            string args = probeGpu ? BuildDiagnosticArgs(settings.Setup) : BuildRunnerArgs("<output>", "<stop-file>");
+            txtCliPreview.Text = "ZnakeHeadless.exe " + args;
+            btnDryRun.Text = probeGpu ? "Probe GPU" : "Dry Run";
+            lblDryResult.Text = probeGpu ? CpuRunInstruction : "";
+            lblDryResult.ForeColor = Color.Gray;
+            txtGpuReport.Hide();
         }
 
         private void RefreshDimensions(string path)

@@ -123,12 +123,14 @@ namespace Znake.Tests
             TestRunner.Check(args.Contains("--stop-file \"/some/stop\""), "CLI arg: stop file");
             TestRunner.Check(!args.Contains("--duration") && !args.Contains("--output"),
                 "CLI arg: no unknown --duration/--output flags");
-            string dry = Znake.ControlPanel.SetupStep.BuildRunnerArgs(settings.Setup, null, null, false, true);
+            string dry = Znake.ControlPanel.SetupStep.BuildDiagnosticArgs(settings.Setup);
             TestRunner.Check(dry.StartsWith("--validate-only "), "CLI arg: dry run uses --validate-only");
             TestRunner.Check(!args.Contains("--browser-berry-ai"), "Browser berry AI is off by default");
             TestRunner.Check(args.Contains("--simulation-device cpu"), "The Setup default explicitly selects CPU simulation");
             var gpu = settings.Setup.Clone();
             gpu.SimulationDevice = "gpu";
+            TestRunner.Check(Znake.ControlPanel.SetupStep.BuildDiagnosticArgs(gpu) == "--probe-gpu",
+                "Setup runs the hardware probe for a probe-only adapter");
             TestRunner.Check(Znake.ControlPanel.SetupStep.BuildRunnerArgs(gpu, null, null, true, false)
                 .Contains("--simulation-device gpu"), "A requested GPU does not revert to CPU on Resume");
             settings.Setup.BrowserBerryRules = new BrowserBerryOptions { Walls = true, PreferBerryColors = true };

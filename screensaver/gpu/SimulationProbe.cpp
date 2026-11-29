@@ -27,17 +27,56 @@ struct Cell {
 };
 RWStructuredBuffer<Cell> board : register(u0);
 
-double FallWithDouble(double exponent) {
-    precise double x = exponent * (-0.10536051565782628L / 32.0L);
-    precise double term = 1.0L, sum = 1.0L;
+struct DoubleDouble {
+    double high;
+    double low;
+};
+
+DoubleDouble Normalize(double high, double low) {
+    precise double sum = high + low;
+    DoubleDouble value = { sum, low - (sum - high) };
+    return value;
+}
+
+DoubleDouble Add(DoubleDouble first, DoubleDouble second) {
+    precise double sum = first.high + second.high;
+    precise double moved = sum - first.high;
+    precise double error = (first.high - (sum - moved)) + (second.high - moved);
+    return Normalize(sum, error + (first.low + second.low));
+}
+
+DoubleDouble Multiply(DoubleDouble first, DoubleDouble second) {
+    precise double high = first.high * second.high;
+    precise double error = fma(first.high, second.high, -high);
+    precise double low = error + (first.high * second.low + first.low * second.high);
+    return Normalize(high, low);
+}
+
+DoubleDouble Divide(DoubleDouble number, double divisor) {
+    precise double high = number.high / divisor;
+    precise double low = (fma(-high, divisor, number.high) + number.low) / divisor;
+    return Normalize(high, low);
+}
+
+double FallWithDoubleDouble(double exponent) {
+    const double saturationExponent = 356.0L;
+    if (exponent >= saturationExponent) return 1.0L;
+
+    // High and low parts of ln(the binary64 value 0.9) / 32.
+    DoubleDouble baseLog = { -0.0032925161143070713L, 1.5031716176201375e-19L };
+    DoubleDouble power = { exponent, 0.0L };
+    DoubleDouble x = Multiply(power, baseLog);
+    DoubleDouble term = { 1.0L, 0.0L }, sum = term;
     [unroll]
-    for (uint n = 1; n <= 16; ++n) {
-        term = term * x / double(n);
-        sum = sum + term;
+    for (uint n = 1; n <= 24; ++n) {
+        term = Divide(Multiply(term, x), double(n));
+        sum = Add(sum, term);
     }
     [unroll]
-    for (uint square = 0; square < 5; ++square) sum = sum * sum;
-    return 1.0L - sum;
+    for (uint square = 0; square < 5; ++square) sum = Multiply(sum, sum);
+    double roundedPower = sum.high;
+    precise double result = 1.0L - roundedPower;
+    return result;
 }
 
 [numthreads(64, 1, 1)]
@@ -51,7 +90,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     const double exponent = asdouble(cell.fallLow, cell.fallHigh);
     cell.state = value ^ (value >> 14);
     cell.fall = asuint(1.0f - pow(0.9f, float(exponent)));
-    asuint(FallWithDouble(exponent), cell.fallLow, cell.fallHigh);
+    asuint(FallWithDoubleDouble(exponent), cell.fallLow, cell.fallHigh);
     board[id.x] = cell;
 }
 )";
@@ -141,8 +180,9 @@ void Probe(const wchar_t* name, FallReference fallReference, wchar_t* report, un
     std::array<Cell, Cells> source{};
     std::array<double, Cells> exponents;
     for (unsigned i = 0; i < Cells; ++i) {
-        double exponent = (i + 1) / 128.0;
-        if (i >= Cells / 2) {
+        double exponent = i / 128.0;
+        if (i == Cells / 2 - 1) exponent = 356.0;
+        else if (i >= Cells / 2) {
             const double draw = Mix(i) / 4294967296.0;
             const double target = std::log1p(-draw) / std::log(0.9);
             const double drop = fmax(1.0, ceil(target / 2));
@@ -197,7 +237,7 @@ void Probe(const wchar_t* name, FallReference fallReference, wchar_t* report, un
     QueryPerformanceCounter(&readEnd);
     Check(device->GetDeviceRemovedReason(), "GPU health check");
 
-    unsigned floatDifferences = 0, doubleDifferences = 0, doubleDecisionDifferences = 0;
+    unsigned floatDifferences = 0, doubleDifferences = 0, doubleDecisionDifferences = 0, probabilityDifferences = 0;
     double worstFloatError = 0, worstDoubleError = 0;
     constexpr double DrawCount = 4294967296.0;
     for (unsigned i = 0; i < Cells; ++i) {
@@ -212,6 +252,7 @@ void Probe(const wchar_t* name, FallReference fallReference, wchar_t* report, un
         double fp64;
         std::memcpy(&fp64, &fallBits, sizeof(fp64));
         const double reference = fallReference(exponents[i]);
+        if (fp64 != reference) ++probabilityDifferences;
         worstFloatError = fmax(worstFloatError, fabs(reference - probability));
         worstDoubleError = fmax(worstDoubleError, fabs(reference - fp64));
         if (ceil(reference * DrawCount) != ceil(double(probability) * DrawCount)) ++floatDifferences;
@@ -225,12 +266,12 @@ void Probe(const wchar_t* name, FallReference fallReference, wchar_t* report, un
         L"%ls (PCI vendor %04X, device %04X, D3D feature level %04X)\n"
         L"%u board cells match the CPU integer RNG mix and FP64 add/multiply reference. Extended FP64: %ls.\n"
         L"Shader pow(float): %u/%u fall thresholds differ on the 32-bit RNG grid, max error %.9g.\n"
-        L"FP64 fall approximation: %u/%u thresholds differ, max error %.9g (includes 512 inputs near RNG decision boundaries).\n"
-        L"FP64 approximation changed %u/%u seeded fall decisions near those boundaries.\n"
+        L"Double-double fall approximation: %u/%u thresholds differ, %u probabilities differ, max error %.9g.\n"
+        L"Double-double approximation changed %u/%u seeded fall decisions near RNG decision boundaries.\n"
         L"Test dispatch %.3f ms, GPU-to-host copy/map %.3f ms. These timings are for the probe board.",
         info.Description, info.VendorId, info.DeviceId, static_cast<unsigned>(level), Cells,
         options.ExtendedDoublesShaderInstructions ? L"supported" : L"unavailable",
-        floatDifferences, Cells, worstFloatError, doubleDifferences, Cells, worstDoubleError,
+        floatDifferences, Cells, worstFloatError, doubleDifferences, Cells, probabilityDifferences, worstDoubleError,
         doubleDecisionDifferences, Cells / 2,
         (after - before) * 1000.0 / frequency.Frequency,
         (readEnd.QuadPart - readStart.QuadPart) * 1000.0 / clock.QuadPart);

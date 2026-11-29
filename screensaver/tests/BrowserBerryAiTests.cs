@@ -7,6 +7,9 @@ namespace Znake.Tests
     {
         internal static void Run()
         {
+            OneMovePerTurnWithoutPacingGenes();
+            DeadEndsReverseAndClosedCellsDoNotPark();
+            ManualPauseAndSingleStepWork();
             AdultsSeekAcrossTheBoard();
             WrapAffectsBothTargetAndMove();
             ChildrenUseAdventureAndBecomeIndependent();
@@ -14,6 +17,70 @@ namespace Znake.Tests
             BerryColorsAreAnOptionalPreference();
             CollisionRiskBreaksATargetTie();
             OpenSpaceAndSnakeColorsGuideWandering();
+        }
+
+        private static void OneMovePerTurnWithoutPacingGenes()
+        {
+            World world = Arena(new Cell(8, 8));
+            Snake snake = world.Snakes[0];
+            var field = ColorGrid.Uniform(world.Width, world.Height, snake.Skin);
+            long moves = snake.Moves;
+            world.Step(field, 0);
+            TestRunner.Check(snake.Moves == moves + 1, "Browser AI moves on the first turn from rest");
+
+            Gene[] pacing = { Gene.Speed, Gene.Acceleration, Gene.SpeedVariability, Gene.MovementDrive,
+                Gene.Sprint, Gene.SprintDuration, Gene.SprintFrequency, Gene.SprintCost, Gene.MissedMoveStress };
+            foreach (Gene gene in pacing) snake.Genes[gene] = 1;
+            snake.Speed = 50;
+            snake.Motion = 0.99;
+            snake.SprintRemaining = 4;
+            snake.ConsecutiveMissedMoves = 5;
+            snake.IdleColorSeconds = 1;
+            for (int turn = 2; turn <= 5; turn++)
+            {
+                Cell before = snake.Body[0];
+                world.Step(field, 0);
+                TestRunner.Check(snake.Moves == moves + turn && world.BoardDistance(before, snake.Body[0]) == 1,
+                    "Browser AI takes exactly one grid step per turn regardless of pacing genes and prior speed");
+                TestRunner.Check(Array.TrueForAll(pacing, gene => snake.GeneActivity(gene) == 0),
+                    "Browser AI leaves pacing, sprint, and missed-move genes inactive");
+            }
+            TestRunner.Check(snake.SprintRemaining == 0 && snake.ConsecutiveMissedMoves == 0 && !snake.IdleColorSeconds.HasValue,
+                "Browser AI clears sprint and parking timers from earlier turns");
+        }
+
+        private static void DeadEndsReverseAndClosedCellsDoNotPark()
+        {
+            World world = Arena(new Cell(1, 0), width: 2, height: 1);
+            world.BrowserBerryRules.Walls = true;
+            Snake snake = world.Snakes[0];
+            snake.Body.Add(new Cell(0, 0));
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Moves == 1 && snake.Body[0].Equals(new Cell(0, 0)) && snake.Body.Count == 2 &&
+                snake.GeneActivity(Gene.MovementDrive) == 0,
+                "A trapped snake reverses into its vacating tail without Movement Drive");
+
+            world = Arena(new Cell(0, 0), width: 1, height: 1);
+            snake = world.Snakes[0];
+            snake.Genes[Gene.MissedMoveStress] = 1;
+            for (int turn = 0; turn < 6; turn++) MoveOnce(world, snake);
+            TestRunner.Check(snake.Moves == 0 && snake.ConsecutiveMissedMoves == 0 &&
+                !snake.IdleColorSeconds.HasValue && snake.GeneActivity(Gene.MissedMoveStress) == 0,
+                "A one-cell board has no legal move and does not accumulate parking penalties");
+        }
+
+        private static void ManualPauseAndSingleStepWork()
+        {
+            World world = Arena(new Cell(8, 8));
+            Snake snake = world.Snakes[0];
+            world.Manual = new ManualSteering { Heading = 0 };
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Moves == 0 && snake.Body[0].Equals(new Cell(8, 8)), "Browser mode honors manual pause");
+
+            world.Manual.Paused = false;
+            world.Manual.SingleMove = true;
+            MoveOnce(world, snake);
+            TestRunner.Check(snake.Moves == 1 && snake.Body[0].Equals(new Cell(9, 8)), "Browser mode honors a manual single step");
         }
 
         private static void AdultsSeekAcrossTheBoard()
@@ -70,7 +137,8 @@ namespace Znake.Tests
             Snake child = world.Snakes[0];
             Snake parent = AddStationary(world, new Cell(18, 8), child.Skin);
             child.DependentParentId = parent.Id;
-            AddBerry(world, new Cell(10, 2), child.Skin);
+            var berry = new Cell(10, 2);
+            AddBerry(world, berry, child.Skin);
             MoveOnce(world, child);
             TestRunner.Check(child.Body[0].Equals(new Cell(11, 8)), "A dependent follows its parent when berries lie beyond five cells");
             child.Genes[Gene.Adventure] = 1;
@@ -80,8 +148,9 @@ namespace Znake.Tests
             child.Genes[Gene.Adventure] = 0;
             child.Body.Add(new Cell(11, 8));
             child.LayerOrder.Add(world.NewLayerOrder());
+            int distance = world.BoardDistance(child.Body[0], berry);
             MoveOnce(world, child);
-            TestRunner.Check(child.DependentParentId == null && child.Body[0].Y == 6,
+            TestRunner.Check(child.DependentParentId == null && world.BoardDistance(child.Body[0], berry) == distance - 1,
                 "Outgrowing a parent permanently restores board-wide targeting");
         }
 
@@ -144,9 +213,9 @@ namespace Znake.Tests
             }
         }
 
-        private static World Arena(Cell head, int heading = 0)
+        private static World Arena(Cell head, int heading = 0, int width = 24, int height = 20)
         {
-            var world = new World(24, 20, 42, null, 8) { BrowserBerryRules = new BrowserBerryOptions() };
+            var world = new World(width, height, 42, null, 8) { BrowserBerryRules = new BrowserBerryOptions() };
             world.Snakes[0] = new Snake(world.Snakes[0].Id, true, new Genome(), new Rgb(0, 0, 0),
                 new List<Cell> { head }, heading);
             return world;
@@ -169,8 +238,6 @@ namespace Znake.Tests
 
         private static void MoveOnce(World world, Snake snake)
         {
-            snake.Speed = 1;
-            snake.Motion = 0.99;
             world.Step(ColorGrid.Uniform(world.Width, world.Height, snake.Skin), 0);
         }
     }

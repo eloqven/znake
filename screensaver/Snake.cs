@@ -268,6 +268,7 @@ namespace Znake
         {
             usedGenes = activeGenes = inhibitedGenes = 0;
             bool paused = manual != null && manual.Paused;
+            bool fixedTurns = habitat != null && habitat.BrowserBerryRules != null;
             double startingCapacity = Capacity(night);
             double previousRatio = Numbers.Unit(Stress / startingCapacity);
             if (!CalmForTailGrowth(night, startingCapacity))
@@ -277,7 +278,8 @@ namespace Znake
                 double wait = TailGrowthWait ?? TailDwell(night) * random.Between(0.75, 1.25);
                 TailGrowthWait = Math.Max(0, wait - seconds);
             }
-            if (manual == null && SprintRemaining <= 0 && random.Next() < 1 - Math.Exp(-seconds *
+            if (fixedTurns) SprintRemaining = 0;
+            else if (manual == null && SprintRemaining <= 0 && random.Next() < 1 - Math.Exp(-seconds *
                 SprintRate(night) * (1 - previousRatio)))
                 SprintRemaining = SprintDuration(night);
 
@@ -285,12 +287,12 @@ namespace Znake
             if (sprintTime > 0) ActivateGene(Gene.Sprint);
             SprintRemaining -= sprintTime;
             MovementExposure exposure = MoveAndSample(field, night, seconds, sprintTime / seconds, previousRatio,
-                random, crossing, arrived, habitat, manual);
+                random, crossing, arrived, habitat, manual, fixedTurns);
             if ((Entering || !IsResident) && !VisibleOn(field))
                 return;
             if (paused && !exposure.SampledColor && exposure.MissedStress == 0)
             {
-                if (habitat != null) TrackStress(previousRatio, previousRatio, seconds);
+                if (habitat != null && !fixedTurns) TrackStress(previousRatio, previousRatio, seconds);
                 return;
             }
 
@@ -310,7 +312,7 @@ namespace Znake
                 Assimilation += (Numbers.Unit(response.Feed) - Assimilation) * (1 - Math.Exp(-seconds / 12));
 
             double stressFromLight = exposure.SampledColor ? StressFromLight(response, night, seconds) : 0;
-            double stressFromSprint = SprintCost(night) * sprintTime;
+            double stressFromSprint = fixedTurns ? 0 : SprintCost(night) * sprintTime;
             double capacity = Capacity(night);
             double calm = response.Calm(seconds);
             Stress = Math.Max(0, Math.Min(capacity, Stress + stressFromLight + stressFromSprint +
@@ -351,7 +353,7 @@ namespace Znake
                 Spend(environment, night, seconds, random);
             if (habitat != null)
             {
-                TrackStress(previousRatio, Stress / capacity, seconds);
+                if (!fixedTurns) TrackStress(previousRatio, Stress / capacity, seconds);
                 double retention = Numbers.Unit(Express(Gene.StressSmoothing, night)) * 0.98;
                 SmoothedStress = Numbers.Unit((SmoothedStress ?? previousRatio) * retention +
                     Numbers.Unit(Stress / capacity) * (1 - retention));
@@ -478,28 +480,40 @@ namespace Znake
 
         private MovementExposure MoveAndSample(ColorField field, double night, double seconds, double burstFraction,
             double stressFraction, SaverRandom random, Action<Cell> crossing, Action<Cell> arrived,
-            World habitat, ManualSteering manual)
+            World habitat, ManualSteering manual, bool fixedTurns)
         {
             var exposure = new MovementExposure();
             bool paused = manual != null && manual.Paused;
             LightResponse? initialLight = null;
             int missed = 0;
-            double cruise = Math.Min(50, 1.15 + 3.6 * Express(Gene.Speed, night));
-            double variation = random.Between(-1, 1) * Express(Gene.SpeedVariability, night) * stressFraction;
-            double target = cruise * Math.Max(0.28, 1 + variation) + burstFraction * (2.8 + cruise);
-            double acceleration = (0.58 + 2.5 * Express(Gene.Acceleration, night)) *
-                (1 + 0.06 * Body.Count + 0.88 * stressFraction);
-            Speed = Math.Min(50, Numbers.Approach(Speed, target, acceleration * seconds));
-            double drive = manual == null ? 4 * Numbers.Unit(Express(Gene.MovementDrive, night)) : 0;
-            if (drive > Speed) ActivateGene(Gene.MovementDrive);
-            Motion += Math.Max(Speed, drive) * seconds;
-            if (manual != null && manual.Boost && !paused)
+            bool canReverse = false;
+            if (fixedTurns)
             {
-                Cell destination = MoveDestination(habitat, ManualHeading(manual));
-                if (field.Contains(destination) && (habitat == null || !habitat.IsOccupied(destination)))
-                    Motion += (2.8 + cruise) * Numbers.Unit(Express(Gene.Sprint, night)) * seconds;
+                ConsecutiveMissedMoves = 0;
+                IdleColorSeconds = null;
+                Motion = paused ? 0 : 1;
+                if (paused) return exposure;
             }
-            if (manual != null && manual.SingleMove) Motion = 1;
+            else
+            {
+                double cruise = Math.Min(50, 1.15 + 3.6 * Express(Gene.Speed, night));
+                double variation = random.Between(-1, 1) * Express(Gene.SpeedVariability, night) * stressFraction;
+                double target = cruise * Math.Max(0.28, 1 + variation) + burstFraction * (2.8 + cruise);
+                double acceleration = (0.58 + 2.5 * Express(Gene.Acceleration, night)) *
+                    (1 + 0.06 * Body.Count + 0.88 * stressFraction);
+                Speed = Math.Min(50, Numbers.Approach(Speed, target, acceleration * seconds));
+                double drive = manual == null ? 4 * Numbers.Unit(Express(Gene.MovementDrive, night)) : 0;
+                canReverse = drive > 0;
+                if (drive > Speed) ActivateGene(Gene.MovementDrive);
+                Motion += Math.Max(Speed, drive) * seconds;
+                if (manual != null && manual.Boost && !paused)
+                {
+                    Cell destination = MoveDestination(habitat, ManualHeading(manual));
+                    if (field.Contains(destination) && (habitat == null || !habitat.IsOccupied(destination)))
+                        Motion += (2.8 + cruise) * Numbers.Unit(Express(Gene.Sprint, night)) * seconds;
+                }
+                if (manual != null && manual.SingleMove) Motion = 1;
+            }
 
             while (Motion >= 1)
             {
@@ -513,14 +527,14 @@ namespace Znake
                 bool flickerWon = false;
                 bool jerkTurn = false;
                 int next = manual != null ? ManualHeading(manual) : choosing
-                    ? ChooseHeading(field, night, stressFraction, random, habitat, drive > 0, out flickerWon, out jerkTurn) : Heading;
+                    ? ChooseHeading(field, night, stressFraction, random, habitat, canReverse, out flickerWon, out jerkTurn) : Heading;
                 if (next < 0)
                 {
                     missed++;
                     continue;
                 }
                 Cell head = MoveDestination(habitat, next);
-                bool browserArena = habitat != null && habitat.BrowserBerryRules != null && field.Contains(Body[0]);
+                bool browserArena = fixedTurns && field.Contains(Body[0]);
                 if (((IsResident || StaysInArena || browserArena) && !field.Contains(head)) ||
                     (browserArena && head.Equals(Body[0])))
                 {
@@ -548,7 +562,7 @@ namespace Znake
                 if (boosted)
                 {
                     manual.Boost = false;
-                    if (jumpHeight == 0) ActivateGene(Gene.Sprint);
+                    if (jumpHeight == 0 && !fixedTurns) ActivateGene(Gene.Sprint);
                 }
                 int jumpUnits = Math.Max(jumpHeight, boosted ? 1 : 0);
                 int maneuver = (next != Heading ? 1 : 0) + 2 * jumpUnits;
@@ -566,17 +580,17 @@ namespace Znake
                     initialLight = exposure.Light;
                 }
                 LightResponse priorLight = exposure.Light;
-                if (choosing)
+                if (choosing && !fixedTurns)
                     LastMovingGene = jerkTurn ? Gene.StressJerk : flickerWon ? Gene.FlickerAttraction :
                         (burstFraction > 0 ? Gene.Sprint : Gene.Speed);
 
                 Heading = next;
-                if (habitat != null) exposure.MissedStress += ChargeMissedMoves(missed, night, field, habitat);
+                if (habitat != null && !fixedTurns) exposure.MissedStress += ChargeMissedMoves(missed, night, field, habitat);
                 missed = 0;
                 ConsecutiveMissedMoves = 0;
                 IdleColorSeconds = null;
                 SplitHeadOpacity = null;
-                ActivateGene(Gene.Speed);
+                if (!fixedTurns) ActivateGene(Gene.Speed);
                 if (flickerWon) ActivateGene(Gene.FlickerAttraction);
                 if (!IsResident && !field.Contains(head))
                     Exiting = true;
@@ -616,13 +630,13 @@ namespace Znake
                 }
 
                 exposure.Light = SenseBody(field, night, random, habitat != null, out exposure.Color);
-                if (choosing && exposure.Light.Feed > priorLight.Feed + ResponseTolerance)
+                if (choosing && !fixedTurns && exposure.Light.Feed > priorLight.Feed + ResponseTolerance)
                     exposure.FeedingCause = LastMovingGene;
                 if (flickerWon && exposure.Light.Pressure > priorLight.Pressure + ResponseTolerance)
                     exposure.FlickerRaisedPressure = true;
             }
 
-            if (habitat != null)
+            if (habitat != null && !fixedTurns)
             {
                 if ((paused || missed > 0) && !IdleColorSeconds.HasValue) IdleColorSeconds = 0;
                 exposure.MissedStress += ChargeMissedMoves(missed, night, field, habitat);
@@ -759,17 +773,19 @@ namespace Znake
             SaverRandom random, World habitat, bool canReverse, out bool flickerWon, out bool jerkTurn)
         {
             jerkTurn = false;
+            bool browserMode = habitat != null && habitat.BrowserBerryRules != null;
             bool nesting = habitat != null && habitat.HasEgg(Id);
             int? nestHeading = nesting ? habitat.NestHeading(this) : null;
-            if (nestHeading.HasValue)
+            if (nestHeading.HasValue && (!browserMode ||
+                BrowserBerryAi.CanMoveTo(habitat, this, MoveDestination(habitat, nestHeading.Value))))
             {
                 flickerWon = false;
                 return nestHeading.Value;
             }
-            if (habitat != null && habitat.BrowserBerryRules != null)
+            if (browserMode)
             {
                 flickerWon = false;
-                return BrowserBerryAi.ChooseHeading(habitat, this, random, canReverse);
+                return BrowserBerryAi.ChooseHeading(habitat, this, random);
             }
             if (habitat != null)
             {

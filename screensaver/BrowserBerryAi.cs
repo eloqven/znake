@@ -30,7 +30,14 @@ namespace Znake
             public double CollisionRisk;
         }
 
-        internal static int ChooseHeading(World world, Snake snake, SaverRandom random, bool canReverse)
+        internal static bool CanMoveTo(World world, Snake snake, Cell destination)
+        {
+            if (!world.Contains(destination) || destination.Equals(snake.Body[0])) return false;
+            int segment = snake.Body.IndexOf(destination);
+            return segment < 0 || segment == snake.Body.Count - 1;
+        }
+
+        internal static int ChooseHeading(World world, Snake snake, SaverRandom random)
         {
             Cell head = snake.Body[0];
             int opposite = (snake.Heading + 2) % Cell.Directions.Length;
@@ -40,12 +47,15 @@ namespace Znake
             {
                 if (heading == opposite) continue;
                 Cell next = world.MoveDestination(head, heading);
-                if (!world.Contains(next) || snake.Body.Contains(next)) continue;
+                if (!CanMoveTo(world, snake, next)) continue;
                 moves.Add(new Move { Heading = heading, Position = next });
                 neighborhood.Add(next);
                 for (int turn = 0; turn < Cell.Directions.Length; turn++)
                     neighborhood.Add(world.MoveDestination(next, turn));
             }
+
+            Cell rear = world.MoveDestination(head, opposite);
+            if (moves.Count == 0) return CanMoveTo(world, snake, rear) ? opposite : -1;
 
             double gene = Numbers.Signed(snake.Express(Gene.FoodSeeking, 0));
             bool followingParent;
@@ -56,15 +66,8 @@ namespace Znake
                 if (neighborhood.Contains(berry.Position)) berries.Add(berry.Position);
             ScoreSurroundings(world, snake, moves, neighborhood, occupied);
 
-            if (canReverse && moves.TrueForAll(move => occupied.Contains(move.Position)))
-            {
-                Cell rear = world.MoveDestination(head, opposite);
-                if (world.Contains(rear) && !world.IsOccupied(rear))
-                {
-                    snake.ActivateGene(Gene.MovementDrive);
-                    return opposite;
-                }
-            }
+            if (moves.TrueForAll(move => occupied.Contains(move.Position)) && CanMoveTo(world, snake, rear) && !world.IsOccupied(rear))
+                return opposite;
 
             double foodDrive = 1 + Math.Min(gene, 0);
             double nearPreference = 1 - Math.Max(gene, 0);

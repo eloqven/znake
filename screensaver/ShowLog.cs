@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -23,9 +24,15 @@ namespace Znake
         private readonly StreamWriter writer;
         private readonly string show;
         private readonly double snapshotSeconds;
+        private bool EveryTick { get { return snapshotSeconds <= World.StepSeconds; } }
         private double nextSnapshot;
         private bool completeWritten;
         private long lastFlashTick = -1;
+        private readonly MemoryStream batch = new MemoryStream();
+        private int batchRecords;
+        private readonly Stopwatch batchClock = new Stopwatch();
+        private readonly Dictionary<Type, DataContractJsonSerializer> serializers =
+            new Dictionary<Type, DataContractJsonSerializer>();
 
         private ShowLog(string folder, StreamWriter writer, bool startedNew, bool completeWritten,
             double snapshotSeconds)
@@ -123,6 +130,7 @@ namespace Znake
                 FallingDamage = world.FallingDamage,
                 FlashFallLanding = world.FlashFallLanding,
                 InitialTick = world.Ticks,
+                PerTick = EveryTick || world.ShowUntilExtinction,
                 SourceFolder = world.SourceRunFolder,
                 SourceTick = world.SourceRunTick,
                 RunSeconds = runSeconds,
@@ -148,7 +156,7 @@ namespace Znake
                 if (completeWritten) return;
                 completeWritten = true;
             }
-            else if (!world.ShowUntilExtinction)
+            else if (!world.ShowUntilExtinction && !EveryTick)
             {
                 if (!force && world.ShowSeconds < nextSnapshot) return;
                 while (nextSnapshot <= world.ShowSeconds) nextSnapshot += snapshotSeconds;
@@ -189,7 +197,8 @@ namespace Znake
                 };
                 foreach (Cell point in snake.Body)
                     body.Points.Add(new ShowLogPoint { X = point.X, Y = point.Y });
-                if (snake.SegmentOpacities != null || snake.SplitHeadOpacity.HasValue || snake.SplitTailOpacity.HasValue)
+                body.TailFraction = snake.TailFraction;
+                if (snake.PartialTail.HasValue)
                 {
                     body.Opacities = new List<double>(snake.Body.Count);
                     for (int index = 0; index < snake.Body.Count; index++)
@@ -207,7 +216,9 @@ namespace Znake
                 foreach (VineSquare square in vine.Squares)
                     record.Vines.Add(Mark(square.Position, square.Tone));
 
-            Write(record);
+            if (force || world.ShowComplete || (!EveryTick && !world.ShowUntilExtinction))
+                Write(record);
+            else BufferSnapshot(record);
         }
 
         internal void RecordFlash(World world)
@@ -235,6 +246,7 @@ namespace Znake
 
         internal long CheckpointOffset()
         {
+            FlushSnapshots();
             writer.Flush();
             var file = (FileStream)writer.BaseStream;
             file.Flush(true);
@@ -258,20 +270,65 @@ namespace Znake
             return (int)Math.Round(Math.Max(0, Math.Min(1, value)) * 255);
         }
 
-        private void Write<T>(T record)
+        private byte[] Serialize<T>(T record)
         {
-            var serializer = new DataContractJsonSerializer(typeof(T),
-                new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true });
+            DataContractJsonSerializer serializer;
+            if(!serializers.TryGetValue(typeof(T),out serializer))
+            {
+                serializer = new DataContractJsonSerializer(typeof(T),
+                    new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true });
+                serializers.Add(typeof(T),serializer);
+            }
             using (var stream = new MemoryStream())
             {
                 serializer.WriteObject(stream, record);
-                writer.WriteLine(Encoding.UTF8.GetString(stream.ToArray()));
+                return stream.ToArray();
             }
+        }
+
+        private void BufferSnapshot(ShowLogSnapshot record)
+        {
+            byte[] raw=Serialize(record);
+            if(raw.Length+1>ReplayLogBlock.MaxRawBytes)
+            {
+                FlushSnapshots();
+                writer.WriteLine(Encoding.UTF8.GetString(raw));
+                return;
+            }
+            if(batch.Length+raw.Length+1>ReplayLogBlock.MaxRawBytes) FlushSnapshots();
+            if(batchRecords==0) batchClock.Restart();
+            batch.Write(raw,0,raw.Length);
+            batch.WriteByte(10);
+            batchRecords++;
+            // Bound live preview latency and memory, even at unrestricted simulation pace.
+            if(batchRecords>=ReplayLogBlock.MaxRecords || batchClock.ElapsedMilliseconds>=80)
+                FlushSnapshots();
+        }
+
+        private void FlushSnapshots()
+        {
+            if(batchRecords==0) return;
+            byte[] raw=batch.ToArray();
+            // Tiny batches are cheaper as ordinary JSONL; keep both formats readable.
+            string block=batchRecords>=8?ReplayLogBlock.Encode(raw,batchRecords):null;
+            if(block!=null && Encoding.UTF8.GetByteCount(block)+2<raw.Length)
+                writer.WriteLine(block);
+            else writer.Write(Encoding.UTF8.GetString(raw));
+            batch.SetLength(0);
+            batchRecords=0;
+            batchClock.Reset();
+        }
+
+        private void Write<T>(T record)
+        {
+            FlushSnapshots();
+            writer.WriteLine(Encoding.UTF8.GetString(Serialize(record)));
         }
 
         public void Dispose()
         {
-            writer.Dispose();
+            try { FlushSnapshots(); }
+            finally { batch.Dispose(); writer.Dispose(); }
         }
     }
 
@@ -280,6 +337,7 @@ namespace Znake
     {
         [DataMember(Name = "type")] public string Type = "start";
         [DataMember(Name = "version")] public int Version = ShowLog.Version;
+        [DataMember(Name = "snapshotEncoding")] public string SnapshotEncoding = "mixed-jsonl-deflate-v1";
         [DataMember(Name = "show")] public string Show;
         [DataMember(Name = "utcTicks")] public long UtcTicks;
         [DataMember(Name = "seed")] public uint Seed;
@@ -293,6 +351,7 @@ namespace Znake
         [DataMember(Name = "fallingDamage", EmitDefaultValue = false)] public bool FallingDamage;
         [DataMember(Name = "flashFallLanding", EmitDefaultValue = false)] public bool FlashFallLanding;
         [DataMember(Name = "initialTick", EmitDefaultValue = false)] public long InitialTick;
+        [DataMember(Name = "perTick", EmitDefaultValue = false)] public bool PerTick;
         [DataMember(Name = "sourceFolder", EmitDefaultValue = false)] public string SourceFolder;
         [DataMember(Name = "sourceTick", EmitDefaultValue = false)] public long? SourceTick;
         [DataMember(Name = "runSeconds", EmitDefaultValue = false)] public double RunSeconds;
@@ -342,6 +401,7 @@ namespace Znake
         [DataMember(Name = "visionRadius")] public double VisionRadius;
         [DataMember(Name = "babyRadius", EmitDefaultValue = false)] public double? BabyRadius;
         [DataMember(Name = "opacities", EmitDefaultValue = false)] public List<double> Opacities;
+        [DataMember(Name = "tailFraction", EmitDefaultValue = false)] public double? TailFraction;
         [DataMember(Name = "red")] public int Red;
         [DataMember(Name = "green")] public int Green;
         [DataMember(Name = "blue")] public int Blue;

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.Serialization;
@@ -213,6 +213,7 @@ namespace Znake
 
         public IEnumerable<KeyValuePair<Cell, Tint>> Tints(bool debug) { return debug ? sensed : visible; }
         public Rgb At(Cell point) { return DebugTint(point).Apply(raw[point]); }
+        internal Rgb BackgroundAt(Cell point) { return raw[point]; }
 
         public Rgb Average(IList<Cell> body)
         {
@@ -227,6 +228,7 @@ namespace Znake
 
         public double Flicker(Cell point, ColorChannels channels = ColorChannels.All)
         {
+            if (Object.ReferenceEquals(previous, raw) && raw.Contains(point) && raw[point].IsValid()) return 0;
             return previous != null && previous.Contains(point)
                 ? Rgb.Distance(previous[point].SensitiveChannels(raw[point], channels), raw[point]) : 0;
         }

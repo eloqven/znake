@@ -32,7 +32,8 @@ namespace Znake.Tests
             SavedSpeciesRestoresTheGenomeAtBirth();
             OriginalSkinKeepsItsShapeAndOpacity();
             RealClockDrivesTheWidgetDayAndNight();
-            EggWaitsForItsMoonAndParent();
+            EggWaitsForItsMoonAndParent(false);
+            EggWaitsForItsMoonAndParent(true);
             TailBiteSplitsOnlyTheEncounteredTail();
             TrayBirthsStayAndManualHealthFollowsSelection();
             FineGeneEditsUsePercentagePoints();
@@ -613,7 +614,7 @@ namespace Znake.Tests
                     int heading = world.FallHeading(mover, random, out drop);
                     choseMiddle |= heading == 2;
                 }
-                TestRunner.Check(choseMiddle != browser, "The fall check honors the active mode's self-overlap rule");
+                TestRunner.Check(choseMiddle, "Both steering modes allow a downhill landing on the snake's own body");
             }
         }
 
@@ -712,21 +713,22 @@ namespace Znake.Tests
             var body = new Cell(2, 0);
             resident.Body = new List<Cell> { new Cell(3, 0), body, new Cell(1, 0) };
             resident.SaturatedFor = resident.TailDwell(0, false);
+            resident.SetTailFraction(0.35);
             using (var pixels = new Bitmap(120, 48))
             using (Graphics graphics = Graphics.FromImage(pixels))
             {
                 BrowserSnakeSkin.Draw(graphics, world, 0, 24, Point.Empty);
                 int single = pixels.GetPixel(60, 12).A;
-                TestRunner.Check(single >= 164 && single <= 167 && pixels.GetPixel(48, 0).A == 0,
-                    "Game skin uses rounded, inset body segments at 65 percent opacity");
+                TestRunner.Check(single == 255 && pixels.GetPixel(48, 0).A == 0,
+                    "Game skin uses rounded, inset complete opaque body segments");
                 TestRunner.Check(pixels.GetPixel(36, 12).A < single && pixels.GetPixel(84, 12).A == 255,
-                    "The game tail fades while the head stays solid");
+                    "Only the fractional tail is translucent while the head stays solid");
                 world.Snakes.Add(new Snake(world.NewId(), false, resident.Genes.Copy(), Rgb.FromBytes(200, 94, 80),
                     new List<Cell> { new Cell(4, 0), body, new Cell(0, 0) }, 0));
                 graphics.Clear(Color.Transparent);
                 BrowserSnakeSkin.Draw(graphics, world, 0, 24, Point.Empty);
                 int overlap = pixels.GetPixel(60, 12).A;
-                TestRunner.Check(overlap > single && overlap < 255, "Game skin composites translucent overlaps");
+                TestRunner.Check(overlap == 255, "Game skin composites complete overlaps without fading");
             }
         }
 
@@ -748,7 +750,7 @@ namespace Znake.Tests
             TestRunner.Near(Genome.Nudge(Gene.LearningOffset, -0.8, -50), -1.3, 1e-12, "Signed edits extend below minus one");
         }
 
-        private static void EggWaitsForItsMoonAndParent()
+        private static void EggWaitsForItsMoonAndParent(bool ignoreMoon)
         {
             var midnight = new DateTime(2026, 3, 22, 0, 0, 0);
             var moon = new DateTimeOffset(midnight, TimeZoneInfo.Local.GetUtcOffset(midnight));
@@ -756,10 +758,11 @@ namespace Znake.Tests
                 "Exactly one hour is enough to reach the upcoming peak");
             TestRunner.Check(Daylight.NextWidgetFullMoon(moon.AddMinutes(-59), null, null) == moon.AddDays(1),
                 "A nest laid inside the last hour waits for the following peak");
-            var world = new World(32, 8, 55, null, 24);
+            var world = new World(32, 8, 55, null, 24) { IgnoreFullMoonIncubation = ignoreMoon };
             Snake parent = world.Snakes[0];
             parent.Entering = false;
             parent.Genes[Gene.VisitorArrival] = 0;
+            parent.Genes[Gene.Fertility] = 0;
             parent.Body.Clear();
             for (int x = 23; x >= 4; x--) parent.Body.Add(new Cell(x, 3));
             ColorGrid field = ColorGrid.Uniform(32, 8, parent.Skin);
@@ -770,15 +773,18 @@ namespace Znake.Tests
             parent.LargestLength = 21;
             world.Step(field, 0, moon.AddHours(-2));
             Egg egg = world.Eggs[parent.Id];
-            TestRunner.Check(egg.Position.Equals(new Cell(3, 3)) && egg.DueUtcTicks == moon.UtcDateTime.Ticks,
+            TestRunner.Check(egg.Position.Equals(new Cell(3, 3)) && egg.DueUtcTicks == (ignoreMoon ? moon.AddHours(-2) : moon).UtcDateTime.Ticks,
                 "Twenty-one squares leave a nest with a fixed position and moon deadline");
+            TestRunner.Check((parent.Body.Count-1)*LengthArithmetic.One+parent.TailUnits+egg.LitterSize*egg.BabyUnits == 21*LengthArithmetic.One, "Laying reserves the exact clutch mass");
             string profile = Path.Combine(Path.GetTempPath(), "Znake-egg-test-" + Guid.NewGuid().ToString("N"));
             try
             {
                 using (var store = StateStore.Open(profile))
                 {
                     store.Save(world, moon.UtcDateTime);
-                    var savedEgg = store.Load(moon.UtcDateTime).Eggs[parent.Id];
+                    var saved = store.Load(moon.UtcDateTime);
+                    TestRunner.Check(saved.IgnoreFullMoonIncubation == ignoreMoon, "Incubation mode survives checkpoint");
+                    var savedEgg = saved.Eggs[parent.Id];
                     TestRunner.Check(savedEgg.Position.Equals(egg.Position) && savedEgg.DueUtcTicks == egg.DueUtcTicks,
                         "Restart preserves the parent, nest coordinates, and real-time deadline");
                 }
@@ -790,22 +796,26 @@ namespace Znake.Tests
                 Directory.Delete(profile);
             }
             parent.Body = new List<Cell> { new Cell(5, 3) };
+            parent.SetTailUnits(LengthArithmetic.One);
             parent.LayerOrder = new List<long> { world.NewLayerOrder() };
             parent.Heading = 0;
             parent.Motion = 0;
             parent.Speed = 0;
             TestRunner.Check(!world.TryReframe(27, 8, new Cell(-4, 0)),
                 "Shrinking keeps the saved nest inside the arena");
-            world.Step(field, 0, moon.AddSeconds(-1));
-            TestRunner.Check(world.Snakes.Count == 1 && world.Eggs.Count == 1, "The baby waits for its moon");
+            if (!ignoreMoon)
+            {
+                world.Step(field, 0, moon.AddSeconds(-1));
+                TestRunner.Check(world.Snakes.Count == 1 && world.Eggs.Count == 1, "The baby waits for its moon");
+            }
             for (int i = 0; i < 8 && world.Eggs.Count > 0; i++)
             {
                 parent.Motion = 0.99;
                 parent.Speed = 1;
-                world.Step(field, 1, moon);
+                world.Step(field, 1, ignoreMoon ? moon.AddHours(-2) : moon);
             }
             TestRunner.Check(world.Eggs.Count == 0 && parent.Body[0].Equals(egg.Position) &&
-                world.Snakes.Count == 2 && world.Snakes[1].Body[0].Equals(egg.Position),
+                world.Snakes.Count == 1 + egg.LitterSize && world.Snakes[1].Body[0].Equals(egg.Position),
                 "The parent takes legal turns to retrieve its baby at the remembered nest");
         }
 
@@ -828,9 +838,9 @@ namespace Znake.Tests
                 world.Snakes[1].Body[1].Equals(parent.Body[3]) &&
                 world.Snakes[1].Genes[Gene.Speed] == parent.Genes[Gene.Speed],
                 "B shares the cut tile and turns the original tail into an exact clone's head");
-            TestRunner.Near(world.Snakes[1].SplitHeadOpacity.Value, 0.63, 1e-9, "The old tip keeps its opacity as a head");
-            TestRunner.Near(parent.SplitTailOpacity.Value, 0.5, 0, "The parent keeps half opacity at the cut");
-            TestRunner.Near(world.Snakes[1].SplitTailOpacity.Value, 0.5, 0, "The clone gets the other half at the cut");
+            TestRunner.Check(!world.Snakes[1].SplitHeadOpacity.HasValue && world.Snakes[1].RenderOpacityAt(0,1)==1, "The reversed tip is now a complete head");
+            TestRunner.Near(parent.TailFraction, 0.5, 0, "The parent keeps half length at the cut");
+            TestRunner.Near(world.Snakes[1].TailFraction, 0.5, 0, "The clone gets the other half length at the cut");
 
             parent.Body.AddRange(new[] { new Cell(6, 4), new Cell(7, 4), new Cell(7, 3), new Cell(6, 3),
                 new Cell(5, 3), new Cell(4, 3), new Cell(3, 3) });

@@ -259,10 +259,10 @@ namespace Znake.Tests
                     ScreenOverlay.DrawBodies(graphics, world, 0);
                 Color selfPixel = image.GetPixel(12, 12);
                 Color sharedPixel = image.GetPixel(36, 12);
-                TestRunner.Check(selfPixel.A > 0 && selfPixel.A < 255,
-                    "Self-crossings remain translucent");
-                TestRunner.Check(sharedPixel.A > 0 && sharedPixel.A < 255 && sharedPixel.R > 60 && sharedPixel.G > 40,
-                    "Different snakes remain visible where their bodies overlap");
+                TestRunner.Check(selfPixel.A == 255,
+                    "Self-crossings preserve fully opaque complete segments");
+                TestRunner.Check(sharedPixel.A == 255 && sharedPixel.R == 255,
+                    "Ordered overlap paints the later complete segment fully opaque");
                 TestRunner.Check(image.GetPixel(60, 12).A == 255,
                     "A single segment stays fully visible");
             }

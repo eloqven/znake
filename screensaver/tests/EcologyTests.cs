@@ -142,25 +142,25 @@ namespace Znake.Tests
                 Math.Abs(snake.FruitGrowthAwards[0].PartialSquare - 0.35) < 1e-12,
                 "Reserved energy growth takes precedence over fruit");
             world.Step(grid, 0);
-            TestRunner.Check(snake.Body.Count == 4 && snake.FruitOpacityAt(3) == 1 && !snake.FruitOpacityAt(2).HasValue,
+            TestRunner.Check(snake.Body.Count == 4 && snake.TailFraction == 1 && !snake.FruitOpacityAt(2).HasValue,
                 "The first square from 135 percent growth is opaque");
             world.Step(grid, 0);
             TestRunner.Near(snake.FruitOpacityAt(4).Value, 0.35, 1e-12, "Overflow grants a 35 percent tail square");
             world.Step(grid, 0);
-            TestRunner.Near(snake.FruitOpacityAt(4).Value, 0.35, 1e-12, "Another growth move carries the earlier square's opacity");
-            TestRunner.Near(snake.FruitOpacityAt(5).Value, 0.2, 1e-12, "The next berry's partial square grows in queue order");
+            TestRunner.Check(snake.Body.Count == 5 && !snake.FruitOpacityAt(3).HasValue,"Second award fills existing tail without another cell");
+            TestRunner.Near(snake.TailFraction, 0.55, 1e-12, "Second award combines with the fractional tail");
             world.Step(grid, 0);
-            TestRunner.Check(snake.Body.Count == 6 && snake.FruitGrowthAwards == null && snake.FruitOpacityAt(5) == 0.2,
-                "Ordinary movement carries opacity without growing again");
+            TestRunner.Check(snake.Body.Count == 5 && snake.FruitGrowthAwards == null && Math.Abs(snake.TailFraction-0.55)<1e-12,
+                "Ordinary movement carries tail mass without growing again");
             snake.EatTail(0);
-            TestRunner.Check(snake.Body.Count == 5 && snake.SegmentOpacities.Count == 5 && snake.FruitOpacityAt(4) > 0.34,
-                "Tail loss removes only the shed square's opacity");
+            TestRunner.Check(snake.Body.Count == 4 && snake.TailFraction == 1 && snake.SegmentOpacities == null,
+                "Tail loss sheds the fractional tip and reveals a complete tail");
 
             const double huge = 18014398509481984.0;
             snake.QueueFruitGrowth(huge);
             var whole = snake.FruitGrowthAwards[0].WholeSquares;
             world.Step(grid, 0);
-            TestRunner.Check(snake.FruitGrowthAwards[0].WholeSquares == whole - 1 && snake.FruitOpacityAt(5) == 1,
+            TestRunner.Check(snake.FruitGrowthAwards[0].WholeSquares == whole - 1 && snake.Body.Count == 5 && snake.TailFraction == 1,
                 "An award above double's integer precision pays down by exactly one opaque square");
         }
 

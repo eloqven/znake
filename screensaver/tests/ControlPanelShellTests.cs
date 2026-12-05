@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
@@ -9,12 +9,27 @@ namespace Znake.Tests
     {
         public static void Run()
         {
+            FloatingLayerShape();
             AppSettingsRoundTrip();
             ThemeToggle();
             StayOnRunCancelsCountdown();
             SingleToastFlag();
             DetectsOnlyNewerPublishedPanelBuilds();
             UiZoomScalesFromTheOriginalLayout();
+        }
+
+        private static void FloatingLayerShape()
+        {
+            var checks=new[]{new CheckBox {Text="Snakes",Checked=true},new CheckBox {Text="Fruits"},new CheckBox {Text="Vines"},new CheckBox {Text="Vision"}};
+            var tracks=new[]{new TrackBar {Minimum=0,Maximum=100,Value=50},new TrackBar(),new TrackBar(),new TrackBar()};
+            try{
+                using(var floating=new Znake.ControlPanel.FloatingLayerControls(checks,tracks)){
+                    TestRunner.Check(floating.Region.IsVisible(7,10),"Floating checkbox remains visible");
+                    TestRunner.Check(!floating.Region.IsVisible(85,22),"Floating controls have a real transparent gap");
+                    tracks[0].Value=100;
+                    TestRunner.Check(floating.Region.IsVisible(166,12),"Opacity thumb shape follows the value");
+                }
+            }finally{foreach(var c in checks)c.Dispose();foreach(var t in tracks)t.Dispose();}
         }
 
         private static void AppSettingsRoundTrip()
@@ -30,12 +45,18 @@ namespace Znake.Tests
                 TestRunner.Check(File.ReadAllText(Path.Combine(tmpDir, "settings.json")).Contains("\"uiZoomPercent\":100"),
                     "The default UI zoom is persisted at 100 percent");
 
+                s.StatsBackground=true;s.StatsBackgroundOpacity=37;s.Setup.DurationSeconds=0;s.Setup.VineShrinkRate=0;s.Save(tmpDir);
                 var loaded = Znake.ControlPanel.AppSettings.Load(tmpDir);
+                TestRunner.Check(loaded.StatsBackground&&loaded.StatsBackgroundOpacity==37,"Statistics background settings persist");
+                TestRunner.Check(loaded.Setup.DurationSeconds==0&&loaded.Setup.VineShrinkRate==0,"Explicit zero settings persist");
                 TestRunner.Check(loaded.Setup.Cast == 42, "AppSettings round-trip: Cast");
                 TestRunner.Check(loaded.Theme == "light",  "AppSettings round-trip: Theme");
                 loaded.UiZoomPercent = 550;
                 loaded.Save(tmpDir);
                 TestRunner.Check(Znake.ControlPanel.AppSettings.Load(tmpDir).UiZoomPercent == 550, "Settings preserve 550% zoom");
+                File.WriteAllText(Path.Combine(tmpDir,"settings.json"),"{\"setup\":{\"cast\":21}}");
+                var legacy=Znake.ControlPanel.AppSettings.Load(tmpDir);
+                TestRunner.Check(legacy.Setup.VineShrinkRate==1&&legacy.Setup.DurationSeconds==7200,"Missing older zero-sensitive settings default correctly");
                 File.WriteAllText(Path.Combine(tmpDir, "settings.json"), "{\"theme\":\"dark\"}");
                 TestRunner.Check(Znake.ControlPanel.AppSettings.Load(tmpDir).UiZoomPercent == 100, "Old settings default to 100% zoom");
                 File.WriteAllText(Path.Combine(tmpDir, "settings.json"), "{\"uiZoomPercent\":900}");

@@ -232,7 +232,7 @@ namespace Znake.ControlPanel
                             for (int idx = 0; idx < body.Points.Count; idx++)
                             {
                                 Znake.Replay.Mark pt = body.Points[idx];
-                                SolidColorBrush brush = idx == 0 ? headBrush : bodyBrush;
+                                SolidColorBrush brush = idx == 0 && !body.TailFraction.HasValue ? headBrush : bodyBrush;
                                 double opacity = body.Opacity(idx);
                                 if (opacity < 1)
                                 {

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 namespace Znake.Tests
 {
@@ -14,13 +14,22 @@ namespace Znake.Tests
                 SnakeTests.Run();
                 BrowserBerryAiTests.Run();
                 EcologyTests.Run();
+                VineRegenerationTests.Run();
+                VineFrontierTests.Run();
+                EcologyConsistencyTests.Run();
+                ReproductionTests.Run();
                 StateTests.Run();
+                OverlayCheckpointTests.Run();
                 WindowsInputTests.Run();
                 WidgetTests.Run();
                 ShowTests.Run();
                 CalibrationTests.Run();
                 HeadlessControlTests.Run();
                 ReplayOverlayTests.Run();
+                ReplayStorageTests.Run();
+                FramePlaybackTests.Run();
+                FractionalTailTests.Run();
+                ExactTailArithmeticTests.Run();
                 ControlPanelShellTests.Run();
                 SimulationParityTests.Run();
                 SetupStepTests.Run();

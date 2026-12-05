@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -13,8 +13,10 @@ namespace Znake.ControlPanel
     internal sealed class RenderSidecar
     {
         [DataMember(Name = "fps")] public double Fps;
-        [DataMember(Name = "speed")] public double Speed;
+        [DataMember(Name = "speed", EmitDefaultValue = false)] public double Speed = 0;
+        [DataMember(Name = "ticksPerFrame", EmitDefaultValue = false)] public string TicksPerFrame;
         [DataMember(Name = "visionOverlay")] public bool VisionOverlay;
+        [DataMember(Name = "statsBackgroundOpacity")] public int StatsBackgroundOpacity;
         [DataMember(Name = "encoder")] public string Encoder;
         [DataMember(Name = "mp4File")] public string Mp4File;
         [DataMember(Name = "renderedUtc")] public string RenderedUtc;

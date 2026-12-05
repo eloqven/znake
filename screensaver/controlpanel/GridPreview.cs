@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -25,6 +25,7 @@ namespace Znake.ControlPanel
         private readonly TrackBar trkVision = MakeTrack(65);
 
         private readonly Panel hostPanel;
+        private readonly FloatingLayerControls floating;
         private GridSceneState currentScene;
 
         public event EventHandler LayerChanged;
@@ -35,19 +36,20 @@ namespace Znake.ControlPanel
         {
             hostPanel = new Panel { Dock = DockStyle.Fill, Tag = "grid" };
 
-            var toolbar = BuildToolbar();
+            floating = new FloatingLayerControls(new[]{chkSnakes,chkFruits,chkVines,chkVision},new[]{trkSnakes,trkFruits,trkVines,trkVision});
+            floating.Location=new Point(8,8);
+            hostPanel.Resize+=delegate{PositionFloating();};
             var layout = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                RowCount = 2,
+                RowCount = 1,
                 ColumnCount = 1,
                 Margin = Padding.Empty,
                 Padding = Padding.Empty
             };
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            layout.Controls.Add(toolbar, 0, 0);
-            layout.Controls.Add(hostPanel, 0, 1);
+            layout.Controls.Add(hostPanel, 0, 0);
+            hostPanel.Controls.Add(floating);
 
             Controls.Add(layout);
 
@@ -69,6 +71,7 @@ namespace Znake.ControlPanel
             {
                 renderer.ViewControl.Dock = DockStyle.Fill;
                 hostPanel.Controls.Add(renderer.ViewControl);
+                floating.BringToFront();
                 if (currentScene != null)
                     renderer.UpdateScene(currentScene);
             }
@@ -77,8 +80,23 @@ namespace Znake.ControlPanel
         public void UpdateScene(GridSceneState scene)
         {
             currentScene = scene;
+            PositionFloating();
             if (scene != null) scene.Layers = layers.Clone();
             if (renderer != null) renderer.UpdateScene(currentScene);
+        }
+
+        private void PositionFloating()
+        {
+            if(floating==null)return;
+            int x=8,y=8;
+            if(currentScene!=null&&currentScene.Start!=null){
+                double w=Math.Max(1,currentScene.Start.Width)*Math.Max(1,currentScene.Start.Square);
+                double h=Math.Max(1,currentScene.Start.Height)*Math.Max(1,currentScene.Start.Square);
+                double scale=Math.Min(hostPanel.ClientSize.Width/w,hostPanel.ClientSize.Height/h);
+                x+=Math.Max(0,(int)((hostPanel.ClientSize.Width-w*scale)/2));
+                y+=Math.Max(0,(int)((hostPanel.ClientSize.Height-h*scale)/2));
+            }
+            floating.Location=new Point(Math.Min(x,Math.Max(0,hostPanel.ClientSize.Width-floating.Width)),Math.Min(y,Math.Max(0,hostPanel.ClientSize.Height-floating.Height)));
         }
 
         public void ApplySettings(AppSettings s)
@@ -117,7 +135,7 @@ namespace Znake.ControlPanel
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
+                WrapContents = false, AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Padding = new Padding(2)
             };
 
@@ -169,7 +187,7 @@ namespace Znake.ControlPanel
             return new TrackBar
             {
                 Minimum = 0, Maximum = 100, Value = Clamp100(value),
-                Width = 70, TickFrequency = 25, SmallChange = 5, LargeChange = 25
+                Width = 65, Height = 24, AutoSize = false, TickStyle = TickStyle.None, TickFrequency = 25, SmallChange = 5, LargeChange = 25
             };
         }
 
@@ -182,6 +200,7 @@ namespace Znake.ControlPanel
                 renderer.Dispose();
                 renderer = null;
             }
+            if(disposing){chkSnakes.Dispose();chkFruits.Dispose();chkVines.Dispose();chkVision.Dispose();trkSnakes.Dispose();trkFruits.Dispose();trkVines.Dispose();trkVision.Dispose();}
             base.Dispose(disposing);
         }
     }

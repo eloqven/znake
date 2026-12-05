@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -13,6 +13,7 @@ namespace Znake.Tests
     {
         public static void Run()
         {
+            NumericHudModes();
             SnapshotCarriesEffectiveVisionRadiusIncludingZero();
             VisionOverlayDrawsOnlyAroundLivingSnakes();
             BabyVisionIgnoresLegacyWholeBoardRadius();
@@ -20,6 +21,28 @@ namespace Znake.Tests
             SpeedAndDoubleFpsFormatCorrectly();
             CpuEncoderFallbackProducesValidMp4();
             ExtinctionStreamsAllStepsWithinGameTime();
+        }
+
+        private static void NumericHudModes()
+        {
+            var start=new Znake.Replay.Record {Square=8,Width=80,Height=60};
+            var scene=new Znake.Replay.Record {Moves=123456,Population=21,Tick=987,MovesPerSecond=12.5};
+            Color original=Color.FromArgb(20,80,140);
+            using(var transparent=new Bitmap(640,480,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using(var opaque=new Bitmap(640,480,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using(var g=Graphics.FromImage(transparent))g.Clear(original);
+                using(var g=Graphics.FromImage(opaque))g.Clear(original);
+                Znake.Replay.Program.PaintNumericHud(transparent,start,scene,0);
+                Znake.Replay.Program.PaintNumericHud(opaque,start,scene,100);
+                TestRunner.Check(transparent.GetPixel(14,12).ToArgb()==original.ToArgb(),"Transparent HUD leaves the background outside glyphs unchanged");
+                TestRunner.Check(opaque.GetPixel(14,12).ToArgb()==Color.FromArgb(8,12,12).ToArgb(),"Opaque HUD paints its background");
+                bool negative=false;
+                for(int y=12;y<100;y++)for(int x=14;x<300;x++)
+                    if(transparent.GetPixel(x,y).ToArgb()==Color.FromArgb(235,175,115).ToArgb())negative=true;
+                TestRunner.Check(negative,"HUD fully covered glyph pixels invert each RGB channel");
+                TestRunner.Check(transparent.GetPixel(500,300).ToArgb()==original.ToArgb()&&opaque.GetPixel(500,300).ToArgb()==original.ToArgb(),"HUD never changes pixels outside its bounds");
+            }
         }
 
         private static void BabyVisionIgnoresLegacyWholeBoardRadius()

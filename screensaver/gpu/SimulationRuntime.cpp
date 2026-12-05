@@ -293,35 +293,43 @@ extern "C" __declspec(dllexport) int __cdecl ZnakeGpuCreateComputeShader(const c
 }
 
 extern "C" __declspec(dllexport) int __cdecl ZnakeGpuSetTurnParams(
-    UINT cellCount, UINT snakeCount, UINT width, UINT height, double night,
+    UINT cellCount, UINT snakeCount, UINT vineCount, UINT width, UINT height,
+    double night, double vineShrinkRate,
     UINT randomState, UINT fruitCount, UINT browserBerryAi, UINT preferBerryColors,
     wchar_t* report, UINT reportCapacity) {
     if (!report || !reportCapacity) return 1;
     try {
         if (!g_device) throw std::runtime_error("The GPU device has not been created.");
 
-        // TurnParams layout matches SimulationTurns.hlsl cbuffer (16-byte aligned, 48 bytes).
+        // TurnParams layout must exactly match SimulationTurns.hlsl cbuffer.
+        // HLSL cbuffer packs scalars at 4-byte boundaries and doubles at 8-byte
+        // boundaries; the layout is: 4 uints, pad, 2 doubles, 4 uints = 56 bytes.
         struct TurnParams {
-            UINT cellCount;
-            UINT snakeCount;
-            UINT width;
-            UINT height;
-            double night;
-            UINT randomState;
-            UINT fruitCount;
-            UINT browserBerryAi;
-            UINT preferBerryColors;
-            UINT pad0;
-            UINT pad1;
+            UINT cellCount;       // 0
+            UINT snakeCount;      // 4
+            UINT vineCount;       // 8
+            UINT width;           // 12
+            UINT height;          // 16
+            UINT pad0;            // 20 (pad to align night at 24)
+            double night;         // 24
+            double vineShrinkRate;// 32
+            UINT randomState;     // 40
+            UINT fruitCount;      // 44
+            UINT browserBerryAi;  // 48
+            UINT preferBerryColors;// 52
+            UINT pad1;            // 56 - pad to 16-byte multiple (D3D11 constant buffer)
+            UINT pad2;            // 60
         };
-        static_assert(sizeof(TurnParams) == 48, "TurnParams must be 48 bytes");
+        static_assert(sizeof(TurnParams) == 64, "TurnParams must be 64 bytes");
 
         TurnParams params{};
         params.cellCount = cellCount;
         params.snakeCount = snakeCount;
+        params.vineCount = vineCount;
         params.width = width;
         params.height = height;
         params.night = night;
+        params.vineShrinkRate = vineShrinkRate;
         params.randomState = randomState;
         params.fruitCount = fruitCount;
         params.browserBerryAi = browserBerryAi;

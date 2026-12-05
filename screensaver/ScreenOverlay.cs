@@ -1,4 +1,5 @@
-using System;
+﻿#define TRACE
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -10,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.IO;
 using System.Linq;
 using System.Runtime.Serialization;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Drawing.Text;
 
@@ -21,6 +23,8 @@ namespace Znake
         private const double CheckpointInterval = 15;
         private const int ShowFrameSteps = 8;
         private const double MaxFrameSeconds = 0.32;
+        private const int DismissalSaveTimeoutMs = 1500;
+        private const int StandaloneSaveGraceMs = 3500;
         private readonly Timer timer = new Timer { Interval = 80 };
         private readonly Stopwatch clock = new Stopwatch();
         private readonly StateStore store;
@@ -45,6 +49,17 @@ namespace Znake
         private double nextSave;
         private double pendingTime = World.StepSeconds;
         private long lastSavedTick;
+        private bool worldDirty;
+        private readonly bool canVetoClose;
+        private bool preparingClose;
+        private bool finalCloseResolved;
+        private bool pausedForSave;
+        private bool shown;
+        private bool windowsShutdown;
+        private Task<bool> pendingDismissalSave;
+        private string saveFailure;
+        internal event Action<string> FinalSaveFailed;
+        internal bool DismissalSaveFailed { get; private set; }
         private int debugSteps;
         private ManualHealthOverlay manualHealth;
         private long? inspectedSnakeId;
@@ -72,13 +87,16 @@ namespace Znake
 #endif
 
         public ScreenOverlay(StateStore store, SaverSettings settings, World world,
-            WidgetViewport? viewport = null, bool resetShowLog = false)
+            WidgetViewport? viewport = null, bool resetShowLog = false, bool interactiveDesktop = false)
         {
             this.store = store;
             this.settings = settings;
             this.world = world;
             this.viewport = viewport;
             this.resetShowLog = resetShowLog;
+            canVetoClose = interactiveDesktop || viewport.HasValue;
+            lastSavedTick = world == null ? 0 : world.Ticks;
+            worldDirty = world != null && !store.HasCheckpointFor(world);
             ApplySettings(settings);
 #if ZNAKE_SMOKE
             if (!viewport.HasValue)
@@ -88,8 +106,7 @@ namespace Znake
                     this.cornerBounds = () => smokeBounds.Value;
             }
 #endif
-            monitorInput = !viewport.HasValue && cornerBounds == null;
-            lastSavedTick = world == null ? 0 : world.Ticks;
+            monitorInput = !canVetoClose && cornerBounds == null;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
@@ -133,12 +150,13 @@ namespace Znake
                 cursorHidden = true;
             }
             clock.Start();
+            shown = true;
             nextSave = CheckpointInterval;
 #if ZNAKE_SMOKE
             SmokeTrace.Started(Handle, world, settings.Debug);
 #endif
             Frame();
-            if (!IsDisposed) timer.Start();
+            if (!IsDisposed && !pausedForSave && !finalCloseResolved) timer.Start();
         }
 
         private Rectangle FrameBounds()
@@ -166,6 +184,20 @@ namespace Znake
         {
             settings = updated;
             if (world == null) return;
+            if (!viewport.HasValue && settings.VineShrinkRate.HasValue && world.VineShrinkRate != settings.VineShrinkRate)
+            {
+                world.VineShrinkRate = settings.VineShrinkRate;
+                worldDirty = true;
+            }
+            if (!viewport.HasValue && world.VineRegeneration != settings.VineRegeneration)
+            {
+                world.VineRegeneration = settings.VineRegeneration;
+                worldDirty = true;
+            }
+            worldDirty |= (world.BrowserBerryRules != null) != settings.BrowserBerryAi ||
+                (world.BrowserBerryRules != null && settings.BrowserBerryAi &&
+                    world.BrowserBerryRules.LifelongBond != settings.LifelongBond) ||
+                world.FallingDamage != settings.FallingDamage || world.FlashFallLanding != settings.FlashFallLanding;
             if (!settings.BrowserBerryAi) world.BrowserBerryRules = null;
             else
             {
@@ -181,11 +213,20 @@ namespace Znake
             DebugPaused = paused;
             debugSteps = 0;
             pendingTime = 0;
+            if (!paused) ResumeSamplingAfterSaveHold();
+        }
+
+        private void ResumeSamplingAfterSaveHold()
+        {
+            if (!pausedForSave || preparingClose || finalCloseResolved) return;
+            pausedForSave = false;
+            lastTime = clock.Elapsed.TotalSeconds;
+            if (shown) timer.Start();
         }
 
         internal void StepDebug()
         {
-            if (SimulationPaused) debugSteps++;
+            if (SimulationPaused && !pausedForSave) debugSteps++;
         }
 
         internal static double VisibleElapsed(double elapsed)
@@ -225,7 +266,7 @@ namespace Znake
             births.Clear();
             world.RemoveAllSnakes();
             inspectedSnakeId = null;
-            lastSavedTick = -1;
+            worldDirty = true;
             if (manualBefore && ManualEnded != null) ManualEnded();
             return Save();
         }
@@ -237,7 +278,7 @@ namespace Znake
                 BirthRequest request = births.Peek();
                 world.Birth(request.Species, true);
                 if (--request.Remaining == 0) births.Dequeue();
-                lastSavedTick = -1;
+                worldDirty = true;
             }
         }
 
@@ -247,7 +288,7 @@ namespace Znake
             AgentReply reply = AgentControl.Apply(world, Night, SimulationPaused, id, request, out changed);
             if (changed)
             {
-                lastSavedTick = -1;
+                worldDirty = true;
                 reply.Saved = Save();
             }
             return reply;
@@ -289,7 +330,7 @@ namespace Znake
         {
             if (ManualActive && world.BiteTail(Night, settings.BrowserSkin))
             {
-                lastSavedTick = -1;
+                worldDirty = true;
                 Save();
             }
         }
@@ -305,16 +346,16 @@ namespace Znake
         internal bool SetSnakeGene(long id, Gene gene, double value, double? step = null)
         {
             Snake snake = InspectedSnake;
-            if (snake == null || snake.Id != id || !Genome.IsValid(gene, value)) return false;
+            if (snake == null || snake.Id != id || snake.MaternalStable || !Genome.IsValid(gene, value)) return false;
             double oldValue = snake.Genes[gene], oldStep = world.GeneEditStep;
-            long previousSave = lastSavedTick;
+            bool wasDirty = worldDirty;
             snake.Genes[gene] = value;
             if (step.HasValue) world.GeneEditStep = step.Value;
-            lastSavedTick = -1;
+            worldDirty = true;
             if (Save()) return true;
             snake.Genes[gene] = oldValue;
             world.GeneEditStep = oldStep;
-            lastSavedTick = previousSave;
+            worldDirty = wasDirty;
             return false;
         }
 
@@ -327,15 +368,18 @@ namespace Znake
                 return false;
             viewport = next;
             if (world != null) RememberViewport();
-            lastSavedTick = -1;
+            worldDirty = true;
             return true;
         }
 
         private void RememberViewport()
         {
+            var anchor = new Cell(Viewport.Anchor.X, Viewport.Anchor.Y);
+            worldDirty |= world.WidgetSquare != Viewport.Square ||
+                world.WidgetFullScreen != Viewport.FullScreen || !Nullable.Equals(world.WidgetAnchor, anchor);
             world.WidgetSquare = Viewport.Square;
             world.WidgetFullScreen = Viewport.FullScreen;
-            world.WidgetAnchor = new Cell(Viewport.Anchor.X, Viewport.Anchor.Y);
+            world.WidgetAnchor = anchor;
         }
 
         private int CellSize { get { return viewport.HasValue ? Viewport.Square : SquareSize; } }
@@ -351,6 +395,7 @@ namespace Znake
 
         private void Frame()
         {
+            if (pausedForSave || preparingClose || finalCloseResolved) return;
             bool moved = PointerMoved();
             if (moved || !WindowsDesktop.IsCurrent())
             {
@@ -396,6 +441,7 @@ namespace Znake
                 {
                     world = new World(raw.Width, raw.Height, unchecked((uint)Guid.NewGuid().GetHashCode()),
                         settings.BirthOverrides(), viewport.HasValue ? CellSize : 0);
+                    worldDirty = true;
                     ApplySettings(settings);
                 }
                 if (viewport.HasValue) RememberViewport();
@@ -411,7 +457,12 @@ namespace Znake
                 else
                     pendingTime += SimulationElapsed(frameSeconds, TimeScale);
                 lastTime = time;
-                if (world.ShowActive && !world.ShowComplete) world.ShowSeconds += VisibleElapsed(frameSeconds);
+                if (world.ShowActive && !world.ShowComplete)
+                {
+                    double elapsed = VisibleElapsed(frameSeconds);
+                    world.ShowSeconds += elapsed;
+                    worldDirty |= elapsed > 0;
+                }
                 DateTimeOffset now = DateTimeOffset.Now;
                 Night = viewport.HasValue ? Daylight.WidgetNightAt(now, settings.Latitude, settings.Longitude) :
                     Daylight.NightAt(now, settings.Latitude, settings.Longitude);
@@ -432,11 +483,15 @@ namespace Znake
                 {
                     if (stepped >= stepBudget || world.ShowComplete) pendingTime = 0;
                     SampleShowRate(time);
-                    if (world.ShowComplete && lastSavedTick != world.Ticks) Save();
+                    if (world.ShowComplete) Save();
                 }
                 if (manualBefore && !ManualActive && ManualEnded != null) ManualEnded();
 
-                if (world.Field == null) world.SampleField(raw, Night);
+                if (world.Field == null)
+                {
+                    if (!world.VineContactsChecked && world.Vines.Count > 0) worldDirty = true;
+                    world.SampleField(raw, Night);
+                }
                 Render(Night);
                 if (!paint.Publish(Handle, display.Location))
                 {
@@ -625,7 +680,7 @@ namespace Znake
                             if (!world.Contains(egg.Position)) continue;
                             Rectangle tile = Tile(egg.Position, CellSize, GridOffset);
                             tile.Inflate(-CellSize / 4, -CellSize / 8);
-                            bool ready = egg.DueUtcTicks <= utcTicks;
+                            bool ready = world.IgnoreFullMoonIncubation || egg.DueUtcTicks <= utcTicks;
                             shell.Color = Rgb.Mix(egg.Parent.BirthColor,
                                 Rgb.FromBytes(255, 235, 176), ready ? 0.8 : 0.45).ToColor(0.95);
                             graphics.FillEllipse(shell, tile);
@@ -694,29 +749,15 @@ namespace Znake
         internal static void DrawBodies(Graphics graphics, World world, double night,
             int square = SquareSize, Point offset = default(Point))
         {
-            var coverage = new Dictionary<Cell, int>();
-            foreach (Snake snake in world.Snakes)
-                foreach (Cell point in snake.Body)
-                {
-                    if (!world.Contains(point)) continue;
-                    int count;
-                    coverage.TryGetValue(point, out count);
-                    coverage[point] = count + 1;
-                }
-
             foreach (Snake snake in world.Snakes)
             {
                 Color solid = snake.Skin.ToColor(1);
-                double tailOpacity = snake.TailOpacity(night);
                 using (var body = new SolidBrush(solid))
                     for (int segment = snake.Body.Count - 1; segment >= 0; segment--)
                     {
                         Cell point = snake.Body[segment];
-                        int layers;
-                        if (!coverage.TryGetValue(point, out layers)) continue;
-                        double? split = snake.SplitOpacity(segment);
-                        double alpha = snake.RenderOpacityAt(segment, segment == snake.Body.Count - 1 ? tailOpacity : 1);
-                        if (layers > 1 && !split.HasValue) alpha *= World.OverlapOpacity / layers;
+                        if (!world.Contains(point)) continue;
+                        double alpha = snake.RenderOpacityAt(segment,1);
                         body.Color = alpha == 1 ? solid : snake.Skin.ToColor(alpha);
                         Rectangle tile = Tile(point, square, offset);
                         graphics.FillRectangle(body, tile);
@@ -762,10 +803,17 @@ namespace Znake
 
         protected override void WndProc(ref Message message)
         {
-            const int RawInput = 0x00FF;
+            const int RawInput = 0x00FF, EndSession = 0x0016;
+            // Another application can cancel shutdown after this overlay has opted to dismiss.
+            bool canceledShutdown = message.Msg == EndSession && message.WParam == IntPtr.Zero && finalCloseResolved;
             bool dismiss = observingInput && message.Msg == RawInput &&
                 WindowsDesktop.IsDismissalInput(message.LParam);
             base.WndProc(ref message);
+            if (canceledShutdown && !IsDisposed)
+            {
+                Close();
+                return;
+            }
             if (dismiss && !IsDisposed)
             {
 #if ZNAKE_SMOKE
@@ -793,30 +841,117 @@ namespace Znake
         }
         protected override void OnMouseDown(MouseEventArgs e) { Close(); }
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        internal void CloseFor(CloseReason reason)
         {
+            windowsShutdown |= reason == CloseReason.WindowsShutDown;
+            if ((windowsShutdown || !IsHandleCreated) && !PrepareClose(windowsShutdown || !canVetoClose))
+                return;
+            Close();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            windowsShutdown |= e.CloseReason == CloseReason.WindowsShutDown;
+            if (!e.Cancel && !PrepareClose(!canVetoClose || windowsShutdown))
+                e.Cancel = true;
+        }
+
+        private bool PrepareClose(bool mustDismiss)
+        {
+            if (finalCloseResolved) return true;
+            if (preparingClose) return false;
+            preparingClose = true;
             timer.Stop();
-            Save();
-            base.OnFormClosed(e);
+            try
+            {
+                if (mustDismiss)
+                {
+                    // Input and shutdown must release the fullscreen overlay even if disk I/O stalls.
+                    RestoreCursor();
+                    if (Visible) Hide();
+                    if (NeedsSave) SaveBeforeDismissal();
+                }
+                else if (!Save())
+                {
+                    pausedForSave = true;
+                    SetDebugPause(true);
+                    if (FinalSaveFailed != null) FinalSaveFailed(saveFailure);
+                    return false;
+                }
+
+                finalCloseResolved = true;
+                return true;
+            }
+            finally { preparingClose = false; }
+        }
+
+        private void SaveBeforeDismissal()
+        {
+            DismissalSaveFailed = true;
+            try
+            {
+                pendingDismissalSave = store.SaveForDismissal(world);
+                if (!WaitForDismissalSave(DismissalSaveTimeoutMs))
+                    Error("Dismissed before the world save could be confirmed. The profile remains locked while the save is pending.");
+            }
+            catch (ObjectDisposedException error) { Error(error.Message); }
+        }
+
+        private bool WaitForDismissalSave(int timeoutMs)
+        {
+            try
+            {
+                if (!pendingDismissalSave.Wait(timeoutMs)) return false;
+                DismissalSaveFailed = !pendingDismissalSave.Result;
+#if ZNAKE_SMOKE
+                if (!DismissalSaveFailed) SmokeTrace.Saved(world);
+#endif
+            }
+            catch (AggregateException error) { Error(error.GetBaseException().Message); }
+            pendingDismissalSave = null;
+            return true;
+        }
+
+        internal bool CompleteStandaloneDismissal()
+        {
+            // Exiting the /s process would terminate a pending thread-pool save.
+            // Application.Run has returned and the window is gone. Allow ordinary dismissal
+            // a little more time without extending the Windows shutdown deadline.
+            if (!windowsShutdown && pendingDismissalSave != null && !WaitForDismissalSave(StandaloneSaveGraceMs))
+                Error("The screensaver is exiting with an unconfirmed checkpoint.");
+            return !DismissalSaveFailed;
+        }
+
+        private bool NeedsSave { get { return world != null && (worldDirty || world.Ticks != lastSavedTick); } }
+
+        internal bool SaveNow()
+        {
+            worldDirty = true;
+            if (!Save()) return false;
+            ResumeSamplingAfterSaveHold();
+            return true;
         }
 
         private bool Save()
         {
-            if (world == null || world.Ticks == lastSavedTick) return true;
-            try
+            if (!NeedsSave) return true;
+            if (StateStore.TryCheckpoint(() => store.Save(world, DateTime.UtcNow), out saveFailure))
             {
-                store.Save(world, DateTime.UtcNow);
                 lastSavedTick = world.Ticks;
+                worldDirty = false;
 #if ZNAKE_SMOKE
                 SmokeTrace.Saved(world);
 #endif
                 return true;
             }
-            catch (IOException error) { Error(error.Message); }
-            catch (InvalidDataException error) { Error(error.Message); }
-            catch (UnauthorizedAccessException error) { Error(error.Message); }
-            catch (SerializationException error) { Error(error.Message); }
+            Error(saveFailure);
             return false;
+        }
+
+        private void RestoreCursor()
+        {
+            if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
         }
 
         private static void Error(string message)
@@ -836,14 +971,15 @@ namespace Znake
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            if (disposing && !IsDisposed)
             {
+                PrepareClose(true);
                 timer.Dispose();
                 if (manualHealth != null) { manualHealth.Dispose(); manualHealth = null; }
                 if (showLog != null) { showLog.Dispose(); showLog = null; }
                 if (showFont != null) { showFont.Dispose(); showFont = null; }
                 ReleaseSurfaces();
-                if (cursorHidden) { Cursor.Show(); cursorHidden = false; }
+                RestoreCursor();
             }
             base.Dispose(disposing);
         }

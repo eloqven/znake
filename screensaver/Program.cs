@@ -49,9 +49,12 @@ namespace Znake
                 using (StateStore store = StateStore.Open(profile))
                 {
                     if (store == null) return;
-                    World world = store.Load(DateTime.UtcNow);
+                    World world = store.LoadOverlay(DateTime.UtcNow);
                     using (var overlay = new ScreenOverlay(store, settings, world))
+                    {
                         Application.Run(overlay);
+                        if (!overlay.CompleteStandaloneDismissal()) Environment.ExitCode = 1;
+                    }
                 }
             }
             catch (IOException error) { Report(error); }

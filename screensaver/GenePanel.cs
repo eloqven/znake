@@ -287,6 +287,7 @@ namespace Znake
                 case Gene.FoodSeeking: return "In Browser berry AI, 0 targets the nearest berry, 1 favors the farthest, and -1 suppresses food seeking.";
                 case Gene.Adventure: return "In Browser berry AI, scales a hatchling's five-square foraging radius while it follows a parent.";
                 case Gene.FruitGrowthOpacity: return "Tail growth per berry. Each 1.0 gives one opaque square, and a positive remainder gives a translucent square. Full moon can add 0.10.";
+                case Gene.Fertility: return "Signed inherited fertility. Zero lays at 21 full squares; positive values increase the chance of laying at 13, 8, or rarely 5; negative values can defer laying to 34. One threshold per growth cycle.";
                 case Gene.FallSusceptibility: return "Scales the chance of falling when Falling damage is on. Values at or below -1 disable falls, and values at or above 1 give twice the neutral exponent.";
                 case Gene.FruitInheritance:
                 case Gene.FruitSurge: return "Legacy genome value retained in saved species and checkpoints.";

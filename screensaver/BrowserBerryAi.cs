@@ -33,9 +33,9 @@ namespace Znake
 
         internal static bool CanMoveTo(World world, Snake snake, Cell destination)
         {
-            if (!world.Contains(destination) || destination.Equals(snake.Body[0])) return false;
-            int segment = snake.Body.IndexOf(destination);
-            return segment < 0 || segment == snake.Body.Count - 1;
+            // Own segments are climbable terrain, not solid walls. The movement
+            // engine applies layer height, maneuver cost and fall rules on landing.
+            return world.Contains(destination) && !destination.Equals(snake.Body[0]);
         }
 
         internal static int ChooseHeading(World world, Snake snake, SaverRandom random)
@@ -86,6 +86,14 @@ namespace Znake
                 double score = -13 * distance * (followingParent ? 1 : foodDrive) + 2 * open + random.Between(0, 2) +
                     (berries.Contains(move.Position) ? berryBonus : 0) - (followingParent && distance < 2 ? 12 : 0) -
                     80 * move.CollisionRisk + 2.2 * move.ColorField;
+                // Keep open ground preferable when all else is equal, without
+                // forbidding self-crossings or treating them as foreign collisions.
+                int selfSegment = snake.Body.IndexOf(move.Position);
+                if (selfSegment >= 0 && selfSegment < snake.Body.Count - 1)
+                {
+                    int climb = world.JumpHeight(snake, move.Position);
+                    if (climb > 0) score -= 4 + 2 * climb * snake.ManeuverUnitCost(0);
+                }
                 if (score <= best) continue;
                 best = score;
                 selected = move.Heading;
@@ -143,16 +151,25 @@ namespace Znake
                         move.ColorField += attraction / Math.Max(1, world.BoardDistance(move.Position, other.Body[0]));
                 }
 
+                // One lottery per foreign snake, even if it overlaps itself.
+                // Combine independent risks instead of taking their maximum.
+                var exposed = new HashSet<Cell>();
                 for (int index = 0; index < other.Body.Count; index++)
                 {
                     Cell point = other.Body[index];
                     if (!neighborhood.Contains(point)) continue;
                     occupied.Add(point);
+                    if (other == snake || !ExposedSegment(world, snake, parent, other, index) || !exposed.Add(point)) continue;
                     foreach (Move move in moves)
-                        if (other != snake && move.Position.Equals(point) && ExposedSegment(world, snake, parent, other, index))
-                            move.CollisionRisk = Math.Max(move.CollisionRisk, risk);
+                        if (move.Position.Equals(point))
+                            move.CollisionRisk = CombineCollisionRisk(move.CollisionRisk, risk);
                 }
             }
+        }
+
+        internal static double CombineCollisionRisk(double first, double second)
+        {
+            return 1 - (1 - first) * (1 - second);
         }
 
         internal static bool HitsForeignSnake(World world, Snake snake, Cell cell, SaverRandom random)

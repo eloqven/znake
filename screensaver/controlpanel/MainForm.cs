@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -25,13 +25,15 @@ namespace Znake.ControlPanel
         private readonly SetupStep  setupStep;
         private readonly RunStep    runStep;
         private readonly RenderStep renderStep;
+        private readonly ScreensaverStep screensaverStep = new ScreensaverStep();
 
         // step pill buttons
         private readonly Button btnSetupPill  = new Button { Text = "1 · Setup" };
         private readonly Button btnRunPill    = new Button { Text = "2 · Run"   };
         private readonly Button btnRenderPill = new Button { Text = "3 · Render" };
+        private readonly Button btnHistory = new Button { Text = "4 · History", AutoSize = true };
+        private readonly Button btnScreensaver = new Button { Text = "5 · Screensaver", AutoSize = true };
         private readonly Button btnSettings = new Button { Text = "Settings" };
-        private readonly Button btnHistory    = new Button { Text = "History"   };
         private readonly Button btnTheme      = new Button { Text = "☀ Light"  };
         private readonly Button btnRestart    = new Button { Text = "Restart to update", AutoSize = true, Visible = false, Tag = "accent" };
         private readonly Timer updateTimer = new Timer { Interval = 1500 };
@@ -42,6 +44,8 @@ namespace Znake.ControlPanel
         private readonly Panel pnlSetup  = new Panel { Dock = DockStyle.Fill };
         private readonly Panel pnlRun    = new Panel { Dock = DockStyle.Fill };
         private readonly Panel pnlRender = new Panel { Dock = DockStyle.Fill };
+        private readonly Panel pnlHistory = new Panel { Dock = DockStyle.Fill };
+        private readonly Panel pnlScreensaver = new Panel { Dock = DockStyle.Fill };
         private readonly Panel pnlSettings = new Panel { Dock = DockStyle.Fill };
         private readonly NumericUpDown uiZoom = new NumericUpDown
         {
@@ -101,21 +105,34 @@ namespace Znake.ControlPanel
                 Margin = Padding.Empty,
                 Padding = Padding.Empty
             };
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
             var toolbar = BuildToolbar();
             root.Controls.Add(toolbar, 0, 0);
+            bool sizingToolbar = false;
+            Action fitToolbar = delegate {
+                if(sizingToolbar || root.ClientSize.Width < 100)return;
+                sizingToolbar=true;
+                try { int height=Math.Max(36,toolbar.GetPreferredSize(new Size(root.ClientSize.Width,0)).Height+4); if(Math.Abs(root.RowStyles[0].Height-height)>0.5f)root.RowStyles[0].Height=height; }
+                finally{sizingToolbar=false;}
+            };
+            root.SizeChanged+=delegate{fitToolbar();};
+            toolbar.Layout+=delegate{fitToolbar();};
 
             var body = new Panel { Dock = DockStyle.Fill };
             pnlSetup.Controls.Add(setupStep);    setupStep.Dock = DockStyle.Fill;
             pnlRun.Controls.Add(runStep);         runStep.Dock   = DockStyle.Fill;
             pnlRender.Controls.Add(renderStep);   renderStep.Dock = DockStyle.Fill;
+            pnlHistory.Controls.Add(renderStep.HistoryView);
             BuildSettings();
             body.Controls.Add(pnlSetup);
             body.Controls.Add(pnlRun);
             body.Controls.Add(pnlRender);
+            body.Controls.Add(pnlHistory);
             body.Controls.Add(pnlSettings);
+            pnlScreensaver.Controls.Add(screensaverStep); screensaverStep.Dock=DockStyle.Fill;
+            body.Controls.Add(pnlScreensaver);
             root.Controls.Add(body, 0, 1);
 
             viewport = new ZoomViewport(root, new Size(760, 480));
@@ -153,17 +170,16 @@ namespace Znake.ControlPanel
             pnlSettings.Controls.Add(layout);
         }
 
-        private Panel BuildToolbar()
+        private Control BuildToolbar()
         {
-            var bar = new Panel { Dock = DockStyle.Top, Height = 36, Tag = "raised" };
             var flow = new FlowLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Fill, AutoSize=false, AutoSizeMode=AutoSizeMode.GrowAndShrink,
                 FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
+                WrapContents = true,
                 Padding = new Padding(2)
             };
-            foreach (var btn in new[] { btnSetupPill, btnRunPill, btnRenderPill, btnSettings, btnHistory })
+            foreach (var btn in new[] { btnSetupPill, btnRunPill, btnRenderPill, btnHistory, btnScreensaver, btnSettings })
             {
                 btn.Height = 28;
                 btn.FlatStyle = FlatStyle.Flat;
@@ -175,8 +191,10 @@ namespace Znake.ControlPanel
             flow.Controls.Add(btnTheme);
             btnRestart.MinimumSize = new Size(0, 28);
             flow.Controls.Add(btnRestart);
-            bar.Controls.Add(flow);
-            return bar;
+            Control oldHeader=runStep.HeaderControls[0].Parent;
+            foreach(Control c in runStep.HeaderControls){c.Anchor=AnchorStyles.Top|AnchorStyles.Left;flow.Controls.Add(c);}
+            if(oldHeader!=null){oldHeader.Visible=false;oldHeader.Height=0;}
+            return flow;
         }
 
         // ── Wire Events ──────────────────────────────────────────────────────
@@ -186,8 +204,10 @@ namespace Znake.ControlPanel
             btnSetupPill.Click  += delegate(object s, EventArgs e) { ShowStep(0); };
             btnRunPill.Click    += delegate(object s, EventArgs e) { ShowStep(1); };
             btnRenderPill.Click += delegate(object s, EventArgs e) { ShowStep(2); };
+            btnHistory.Click += delegate { ShowStep(4); };
+            btnScreensaver.Click += delegate { ShowStep(5); };
             btnSettings.Click   += delegate(object s, EventArgs e) { ShowStep(3); };
-            btnHistory.Click    += OnShowHistory;
+            renderStep.HistorySourceChosen += delegate { ShowStep(2); };
             btnTheme.Click      += OnToggleTheme;
             btnRestart.Click    += OnRestart;
             updateTimer.Tick    += delegate { RefreshRestartButton(); };
@@ -237,6 +257,8 @@ namespace Znake.ControlPanel
                         return;
                     }
                 }
+                if (!screensaverStep.TryCloseInteractive(e.CloseReason) && e.CloseReason != CloseReason.WindowsShutDown)
+                { e.Cancel=true; MessageBox.Show(this,"Could not save the interactive screensaver world.","Save failed"); return; }
                 if (!restarting) PersistSettings();
                 CleanupNotifyIcon();
             };
@@ -312,8 +334,7 @@ namespace Znake.ControlPanel
             if (keyData == Keys.F5)
             {
                 ShowStep(1);
-                string folder = SetupStep.ResolveOutputFolder(
-                    settings.Setup.OutputRoot, settings.Setup.Seed, DateTime.Now);
+                string folder = SetupStep.PlannedOutput(settings.Setup);
                 runStep.StartRun(folder, false);
                 return true;
             }
@@ -358,6 +379,11 @@ namespace Znake.ControlPanel
             pnlRun.Visible    = step == 1;
             pnlRender.Visible = step == 2;
             pnlSettings.Visible = step == 3;
+            pnlHistory.Visible = step == 4;
+            pnlScreensaver.Visible = step == 5;
+            if(step==5)screensaverStep.ActivateTab();else screensaverStep.DeactivateTab();
+            runStep.SetHeaderActive(step==1);
+            if(step==4)renderStep.RefreshHistory();
             viewport.AutoScrollPosition = Point.Empty;
             UpdatePillStyles();
         }
@@ -368,6 +394,8 @@ namespace Znake.ControlPanel
             SetPillActive(btnRunPill,    currentStep == 1);
             SetPillActive(btnRenderPill, currentStep == 2);
             SetPillActive(btnSettings, currentStep == 3);
+            SetPillActive(btnHistory, currentStep == 4);
+            SetPillActive(btnScreensaver, currentStep == 5);
         }
 
         private void SetPillActive(Button btn, bool active)

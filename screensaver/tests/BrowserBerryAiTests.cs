@@ -9,6 +9,8 @@ namespace Znake.Tests
         {
             OneMovePerTurnWithoutPacingGenes();
             DeadEndsReverseAndClosedCellsDoNotPark();
+            RecordedSelfTrapsCanClimb();
+            SelfClimbRetainsLayerCostAndTailMass();
             ManualPauseAndSingleStepWork();
             AdultsSeekAcrossTheBoard();
             WrapAffectsBothTargetAndMove();
@@ -69,6 +71,73 @@ namespace Znake.Tests
             TestRunner.Check(snake.Moves == 0 && snake.ConsecutiveMissedMoves == 0 &&
                 !snake.IdleColorSeconds.HasValue && snake.GeneActivity(Gene.MissedMoveStress) == 0,
                 "A one-cell board has no legal move and does not accumulate parking penalties");
+        }
+
+        private static void RecordedSelfTrapsCanClimb()
+        {
+            // Exact recorded bodies from seed 6723381, 2026-12-05 04:39,
+            // snake 5 at ticks 875 and 2251, including the wrapped enclosure.
+            int[][] coordinates = {
+                new[] {20,34,21,34,22,34,23,34,24,34,25,34,25,33,25,32,24,32,23,32,
+                    22,32,22,33,21,33,20,33,19,33,19,34,19,35,20,35,21,35,22,35,
+                    23,35,23,36,23,37,23,38,24,38,24,39,25,39,26,39,27,39,28,39},
+                new[] {91,37,91,36,91,35,0,35,1,35,1,36,1,37,0,37,0,38,91,38,
+                    90,38,90,37,90,36,90,35,90,34,90,33}
+            };
+            for (int fixture = 0; fixture < coordinates.Length; fixture++)
+            {
+                World world = Arena(new Cell(coordinates[fixture][0],coordinates[fixture][1]), fixture == 0 ? 2 : 1,92,52);
+                Snake snake=world.Snakes[0];
+                snake.Body.Clear();
+                for(int i=0;i<coordinates[fixture].Length;i+=2)
+                    snake.Body.Add(new Cell(coordinates[fixture][i],coordinates[fixture][i+1]));
+                snake.Genes[Gene.ManeuverCost]=0.005;
+                snake.Genes[Gene.MovementCostMultiplier]=1;
+                snake.Energy=0.8;
+                snake.MutatedChannels=ColorChannels.None;
+                Cell original=snake.Body[0];
+                int length=snake.Body.Count;
+                var before=new List<Cell>(snake.Body);
+                world.EnsureLayers();
+                foreach(Cell direction in Cell.Directions)
+                {
+                    Cell target=world.MoveDestination(original,Array.IndexOf(Cell.Directions,direction));
+                    TestRunner.Check(before.Contains(target) && BrowserBerryAi.CanMoveTo(world,snake,target),
+                        "Each own-body neighbor is a legal climb in the recorded trap");
+                }
+                MoveOnce(world,snake);
+                TestRunner.Check(world.Snakes.Contains(snake) && snake.Moves==1 && !snake.Body[0].Equals(original),
+                    "Recorded self-enclosure escapes on the next step rather than waiting for tail erosion");
+                TestRunner.Check(before.Contains(snake.Body[0]) && world.HeadLayer(snake)>=1 && snake.Body.Count==length,
+                    "Escape is a genuine layered self-crossing with no sacrificed length");
+                TestRunner.Check(snake.LayerOrder.Count==snake.Body.Count && snake.Energy<0.8,
+                    "Self-climb preserves segment layers and charges energy");
+            }
+        }
+
+        private static void SelfClimbRetainsLayerCostAndTailMass()
+        {
+            World world=Arena(new Cell(8,8),0);
+            Snake snake=world.Snakes[0];
+            snake.Body.AddRange(new[]{new Cell(7,8),new Cell(7,7),new Cell(8,7),new Cell(9,7),new Cell(9,8),new Cell(9,9)});
+            snake.SetTailFraction(0.35);
+            snake.MutatedChannels=ColorChannels.None;
+            snake.Energy=0.8;
+            snake.Genes[Gene.ManeuverCost]=0.005;
+            snake.Genes[Gene.MovementCostMultiplier]=1;
+            AddBerry(world,new Cell(9,8),snake.Skin);
+            // Directly inspect selection before eating so growth is not part of this fixture.
+            world.EnsureLayers();
+            TestRunner.Check(BrowserBerryAi.ChooseHeading(world,snake,new SaverRandom(42))==0,
+                "A highly attractive fruit on own body is reachable, not categorically blocked");
+            world.Fruits.Clear();world.Vines.Clear();
+            world.Manual=new ManualSteering {Heading=0,Paused=false,Boost=true,SingleMove=true};
+            var units=snake.TailUnits;
+            int count=snake.Body.Count;
+            MoveOnce(world,snake);
+            TestRunner.Check(snake.Body[0].Equals(new Cell(9,8)) && world.HeadLayer(snake)==1 &&
+                snake.Body.Count==count && snake.TailUnits==units,
+                "Crossing retains exact fractional length and actual stacked geometry");
         }
 
         private static void ManualPauseAndSingleStepWork()

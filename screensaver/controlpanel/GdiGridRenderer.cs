@@ -159,7 +159,7 @@ namespace Znake.ControlPanel
                         {
                             Znake.Replay.Mark pt = body.Points[idx];
                             int segmentAlpha = Alpha(alpha, (float)body.Opacity(idx));
-                            Color c = idx == 0
+                            Color c = idx == 0 && !body.TailFraction.HasValue
                                 ? Color.FromArgb(segmentAlpha, Math.Min(255, r + (int)((255 - r) * 0.25f)), Math.Min(255, g + (int)((255 - g) * 0.25f)), Math.Min(255, b + (int)((255 - b) * 0.25f)))
                                 : Color.FromArgb(segmentAlpha, r, g, b);
                             using (var brush = new SolidBrush(c))

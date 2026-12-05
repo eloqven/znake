@@ -1,0 +1,34 @@
+# Znake — GPU replay rendering and MP4 throughput
+
+## Objective and boundary
+
+Accelerate MP4 export of recorded CPU simulations without changing physics, genes, RNG, ecology, checkpoints, or exact rational tick-to-frame mapping. GPU replay rendering is separate from GPU simulation; do not enable GPU simulation. Use an isolated candidate, $ce-work and independent $ce-code-review. Preserve all concurrent changes. No GPU device creation, hardware encode probes or long benchmarks until the coordinator explicitly grants an idle GPU slot. No deployment until reviewed.
+
+## Baseline and evidence
+
+Latest integrated candidate: `%LOCALAPPDATA%\ZnakeParityEvidence\render-progress-20261205-064656\candidate`; check its release manifest and reconcile with actual installed source, which may be older while the user's export runs. Progress protocol, world-local decay, corrected vine rebirth and collision scoring included. Six CPU targets and 1212 checks passed. Do not copy stale candidate files over current source.
+
+Actual run `seed-6723381-20261205-0637` (23 founders, 19977 ticks, 1920x1080): exact 60 FPS and 1/2 ticks per frame produce 39955 frames, approximately 11m06s of video. Current ShowReplay streams BGRA, ~309 GiB of raw frame payload, through stdin. Existing auto selected h264_amf despite NVIDIA RTX 2060 (6 GiB) and AMD Vega adapters. FFmpeg advertises both NVENC and AMF, which does not establish working hardware support. Diagnose the actual probe error instead of assuming NVENC unavailable. Existing WPF preview uses DrawingVisual and RenderTargetBitmap; offscreen WPF bitmap rendering is not proof of GPU rasterization. Do not market it as a new GPU export backend.
+
+CPU progress probe, 65 FHD frames, ticks/frame 8, 30 fps, vision and numeric HUD background opacity 60: validation 1.206s; streaming 5.200s including paint 2.093s, readback .152s, pipe .241s, while another export was active. Not a controlled performance baseline. Repeat on idle machine.
+
+## Phase 1 — measure and fix export plumbing
+
+- Use fixed completed recordings copied read-only, one moving/busy and one egg-only/idle; preserve raw and compressed logs. Measure warm and cold wall time, decoded frames, stage times (validation/decode, draw, HUD, CPU copy, transfer, color conversion, encode/mux/finalize), CPU utilization, GPU engines and memory. Report actual frame throughput vs output FPS; keep exact frame count/duration. Measure CPU libx264, AMF and NVENC separately after permission; capture bounded probe stderr, timeouts, driver/device selection and fallback reasons. Do not auto-launch hardware probes from unit tests.
+- Fix safe output path validation (X5) before native acceleration, ensure output never aliases checkpoint/log/background, and preserve previous MP4 on failed export. Keep sidecar actual encoder, requested encoder, actual renderer, fallback and timings truthful. Review X4 transactional output+metadata, U4 child lifetime and S3 restart ordering; do not accidentally weaken checkpoint protection. Improve cancellation and progress finalization, avoid hanging on stderr/stdout pipes. Existing `ZNAKE_RENDER_PROGRESS` protocol is the contract; actual submitted frames not completed encode; 100 only after publication.
+- Benchmark low-risk optimizations first: persistent background, reusable pixel buffers and HUD masks/glyph cache, avoid repaint on repeated visual state (HUD changes separately), bounded producer/consumer pipeline, avoid repeated full-log decode if safe indexed validation can preserve exact continuity. No approximate/skipped logical ticks. Do not replace rational timeline mapping or truncate recorded frames.
+
+## Phase 2 — true GPU frame rendering
+
+- Separate `--render-device cpu|gpu|auto` from `--encoder cpu|auto|nvenc|amf|qsv`. CPU reference remains default/fallback. Add a Render-tab renderer choice, keep progress/ETA and provenance. Do not conflate GPU preview with GPU export or hardware codec with GPU drawing.
+- Prefer dedicated D3D11 renderer on explicit DXGI adapter, standalone from simulation runtime, compiled in isolated workspace with existing VS x64 tools /W4 /WX. Build a deterministic draw-command representation from replay Record; upload static background once, draw ordered rectangles, ellipses, rings, eyes, fractional-alpha tails, layer ordering, eggs/vines/fruits, wrapped vision clip, fall flash and numeric HUD. Preserve exact background, offsets, clipping, alpha, stats background opacity, inversion semantics, pixel dimensions and scaling/padding. Reuse resources and bounded buffers, no unbounded per-frame allocations. Avoid all GPU simulation ABI calls.
+- Phase 2a: GPU offscreen rasterization with bounded staging readback to existing encoder. Establish visual parity against CPU reference before claiming acceleration. Phase 2b: where supported, GPU-resident render target -> conversion BGRA/NV12 -> hardware encoder on same adapter, avoiding CPU round trip and rawvideo pipe. Evaluate native NVENC/D3D11 integration, licensing/toolchain availability and FFmpeg integration options; do not assume installed CLI accepts shared textures. If interop is not feasible, deliver measured bounded readback path and state limitation. Never install driver/SDK or change system graphics preferences without approval.
+- Use fence/query completion and device-loss handling, no silent renderer changes. Auto may fall back visibly; explicit GPU mode should refuse unsupported requests or explicitly offer CPU fallback. GPU slots exclusive; stop bounded tests on errors. No new GPU runtime or native DLL deployment before review.
+
+## Acceptance criteria
+
+CPU reference versus new path: exact frame count/order, fractional ticks/frame including 1/60 and 8, raw and compressed replay, odd dimensions, wrap, transparency, exact fractional lengths, fall flash, multiple siblings, vision toggle, HUD opacity 0/60/100, idle/egg-only scenes. Compare pre-encode frames (background unchanged outside overlays, pixel exact where expected; quantify raster edge differences), decoded visual metrics and timing. H264 encoders are lossy; do not demand identical encoded bytes across different codecs. Validate actual adapter and codec, no CPU fallback masquerading as GPU. CPU-only build matrix and deterministic checks, independent code review, source and binary hashes, patch replay, benchmark logs and report. Do not modify real runs, production binaries, user presets, or GPU simulation state.
+
+## Mandatory future DeepSeek checks
+
+Read `gpu-integration-contract.md` in latest candidate evidence. Always enumerate actual gene dictionary, indices, defaults, count, migrations, buffers, strides and ABI; never assume 45/46 genes. GPU simulation remains blocked until its own parity milestone, unrelated to video acceleration.

@@ -43,7 +43,28 @@ namespace Znake
         }
         [DataMember] public List<Cell> Body;
         [DataMember(EmitDefaultValue = false)] public List<long> LayerOrder;
+        // Legacy v1 field, validated before migration; never used for new growth.
         [DataMember(EmitDefaultValue = false)] public List<double?> SegmentOpacities;
+        [DataMember(EmitDefaultValue = false)] public double? PartialTail;
+        private BigInteger? exactTail;
+        [DataMember(Name="tailUnits",EmitDefaultValue=false)]
+        private string SavedTailUnits { get { return LengthArithmetic.Encode(exactTail); } set { exactTail=LengthArithmetic.Decode(value); } }
+        internal BigInteger TailUnits { get { return Body.Count==0 ? BigInteger.Zero : exactTail ?? (PartialTail.HasValue ? LengthArithmetic.Units(PartialTail.Value) : LengthArithmetic.One); } }
+        internal bool ValidTailArithmetic(bool requireExact)
+        {
+            if (!PartialTail.HasValue) return !exactTail.HasValue;
+            if (!(PartialTail.Value>0 && PartialTail.Value<1)) return false;
+            if (!exactTail.HasValue) return !requireExact;
+            return exactTail.Value>0 && exactTail.Value<LengthArithmetic.One && LengthArithmetic.Fraction(exactTail.Value)==PartialTail.Value;
+        }
+        internal void UpgradeTailArithmetic()
+        {
+            if (PartialTail.HasValue && !exactTail.HasValue) SetTailUnits(LengthArithmetic.Units(PartialTail.Value));
+            if (FruitGrowthAwards!=null) foreach(var award in FruitGrowthAwards) award.UpgradeArithmetic();
+        }
+        [DataMember(EmitDefaultValue = false)] public LegacyTailRecord LegacyTail;
+        internal double TailFraction { get { return Body.Count == 0 ? 0 : PartialTail ?? 1; } }
+        internal double LengthMass { get { return Body.Count == 0 ? 0 : Body.Count - 1 + TailFraction; } }
         [DataMember(EmitDefaultValue = false)] public List<FruitGrowthAward> FruitGrowthAwards;
         [DataMember] public List<Cell> RecentPath;
         [DataMember] public int LargestLength;
@@ -69,10 +90,14 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public bool Entering;
         [DataMember(EmitDefaultValue = false)] public bool StaysInArena;
         [DataMember(EmitDefaultValue = false)] public bool LaidEggAtLength;
+        [DataMember(EmitDefaultValue = false)] public int EggLayingThreshold = 0;
+        [DataMember(EmitDefaultValue = false)] public int MaternalStabilityTicks = 0;
+        internal bool MaternalStable { get { return MaternalStabilityTicks > 0; } }
         [DataMember(EmitDefaultValue = false)] public long? DependentParentId;
         [DataMember(EmitDefaultValue = false)] public bool ReachedParent;
         [DataMember(EmitDefaultValue = false)] public double? SplitHeadOpacity;
-        [DataMember(EmitDefaultValue = false)] public double? SplitTailOpacity;
+        [DataMember(EmitDefaultValue = false)] public double? SplitTailOpacity; // legacy presentation only
+        [DataMember(EmitDefaultValue = false)] public bool SplitTailPass;
         [DataMember(EmitDefaultValue = false)] public double? IdleColorSeconds;
         [DataMember(EmitDefaultValue = false)] public double? TailGrowthWait;
         [DataMember(EmitDefaultValue = false)] public long ConsecutiveMissedMoves;
@@ -141,7 +166,7 @@ namespace Znake
                 gene != Gene.VisionRadius && gene != Gene.MovementDrive &&
                 gene != Gene.TailGrowthWindow && gene != Gene.MovementCostMultiplier &&
                 gene != Gene.FoodSeeking && gene != Gene.Adventure &&
-                gene != Gene.FruitGrowthOpacity && gene != Gene.FallSusceptibility;
+                gene != Gene.FruitGrowthOpacity && gene != Gene.FallSusceptibility && gene != Gene.Fertility;
         }
 
         internal double ManeuverUnitCost(double night, bool track = false)
@@ -179,31 +204,14 @@ namespace Znake
             return Express(Gene.Sprint, night) * (0.023 + 0.32 * Express(Gene.SprintFrequency, night));
         }
 
-        public double TailOpacity(double night)
-        {
-            return 1 - 0.74 * Numbers.Unit(SaturatedFor / TailDwell(night, false));
-        }
-
-        internal double BrowserTailOpacity(double night)
-        {
-            return Math.Max(0.12, 1 - SaturatedFor / TailDwell(night, false));
-        }
-
-        internal double? SplitOpacity(int index)
-        {
-            if (index == 0 && SplitHeadOpacity.HasValue) return SplitHeadOpacity;
-            return index == Body.Count - 1 ? SplitTailOpacity : null;
-        }
-
         internal double? FruitOpacityAt(int index)
         {
-            return SegmentOpacities == null ? null : SegmentOpacities[index];
+            return index == Body.Count - 1 ? PartialTail : null;
         }
 
         internal double RenderOpacityAt(int index, double normalOpacity)
         {
-            double? split = SplitOpacity(index);
-            return split.HasValue ? split.Value * (FruitOpacityAt(index) ?? 1) : FruitOpacityAt(index) ?? normalOpacity;
+            return index == Body.Count - 1 ? TailFraction : 1;
         }
 
         internal void QueueFruitGrowth(double value)
@@ -216,18 +224,84 @@ namespace Znake
         private void GrowFromFruit()
         {
             FruitGrowthAward award = FruitGrowthAwards[0];
-            double opacity = award.TakeSquare();
-            if (SegmentOpacities == null)
-            {
-                SegmentOpacities = new List<double?>(Body.Count);
-                for (int index = 0; index < Body.Count - 1; index++) SegmentOpacities.Add(null);
-            }
-            SegmentOpacities.Add(opacity);
+            GrowAfterMoveUnits(award.TakeUnits());
             if (!award.HasSquares)
             {
                 FruitGrowthAwards.RemoveAt(0);
                 if (FruitGrowthAwards.Count == 0) FruitGrowthAwards = null;
             }
+        }
+
+        // Called after inserting a new head. A move supplies one possible extra cell.
+        internal void GrowAfterMove(double amount)
+        {
+            if (!(amount > 0 && amount <= 1)) throw new ArgumentOutOfRangeException("amount");
+            GrowAfterMoveUnits(LengthArithmetic.Units(amount));
+        }
+
+        private void GrowAfterMoveUnits(BigInteger amount)
+        {
+            if (amount == LengthArithmetic.One) return;
+            BigInteger sum = TailUnits + amount;
+            if (sum <= LengthArithmetic.One) { DropTail(true); SetTailUnits(sum); }
+            else SetTailUnits(sum-LengthArithmetic.One);
+        }
+
+        internal void SetTailFraction(double fraction)
+        {
+            if (!(fraction > 0 && fraction <= 1)) throw new ArgumentOutOfRangeException("fraction");
+            SetTailUnits(LengthArithmetic.Units(fraction));
+        }
+
+        internal void SetTailUnits(BigInteger units)
+        {
+            if (units<=0 || units>LengthArithmetic.One) throw new ArgumentOutOfRangeException("units");
+            if (units==LengthArithmetic.One) { ClearTail(); return; }
+            exactTail=units;
+            PartialTail=LengthArithmetic.Fraction(units);
+        }
+
+        private void ClearTail() { PartialTail=null; exactTail=null; }
+
+        // Reduce physical length from the tip. A fractional final cell is still an occupied cell.
+        internal void ShrinkTail(double amount)
+        {
+            if (amount < 0 || Double.IsNaN(amount) || Double.IsInfinity(amount)) throw new ArgumentOutOfRangeException("amount");
+            ShrinkTailUnits(LengthArithmetic.Units(amount));
+        }
+
+        internal void ShrinkTailUnits(BigInteger amount)
+        {
+            if (amount<0) throw new ArgumentOutOfRangeException("amount");
+            if (Body.Count==0 || amount.IsZero) return;
+            BigInteger remaining=(Body.Count-1)*LengthArithmetic.One+TailUnits-amount;
+            if (remaining<=0) { while(Body.Count>0) DropTail(); return; }
+            BigInteger remainder;
+            BigInteger whole=BigInteger.DivRem(remaining,LengthArithmetic.One,out remainder);
+            int cells=(int)whole+(remainder.IsZero?0:1);
+            while(Body.Count>cells) DropTail(true);
+            SetTailUnits(remainder.IsZero?LengthArithmetic.One:remainder);
+        }
+
+        // Legacy fruit fractions were mass; split/dwell alpha was presentation, not an additional mass factor.
+        internal void MigrateLegacyTail()
+        {
+            if (SegmentOpacities == null && !SplitHeadOpacity.HasValue && !SplitTailOpacity.HasValue) return;
+            LegacyTail = new LegacyTailRecord { Body = new List<Cell>(Body), Layers = LayerOrder == null ? null : new List<long>(LayerOrder),
+                Opacities = SegmentOpacities == null ? null : new List<double?>(SegmentOpacities),
+                SplitHead = SplitHeadOpacity, SplitTail = SplitTailOpacity };
+            if (SegmentOpacities != null)
+            {
+                BigInteger mass=BigInteger.Zero;
+                foreach (double? opacity in SegmentOpacities) mass+=LengthArithmetic.Units(opacity??1);
+                BigInteger remainder;
+                BigInteger whole=BigInteger.DivRem(mass,LengthArithmetic.One,out remainder);
+                int cells=(int)whole+(remainder.IsZero?0:1);
+                if (cells < 1 || cells > Body.Count) throw new InvalidOperationException("Invalid legacy length.");
+                if (cells < Body.Count) { Body.RemoveRange(cells,Body.Count-cells); if (LayerOrder != null) LayerOrder.RemoveRange(cells,LayerOrder.Count-cells); }
+                SetTailUnits(remainder.IsZero?LengthArithmetic.One:remainder);
+            }
+            SegmentOpacities = null; SplitHeadOpacity = null; SplitTailOpacity = null;
         }
 
         internal void EatTail(double night)
@@ -434,6 +508,7 @@ namespace Znake
 
         private void ObserveColor(Rgb environment, double night, double seconds)
         {
+            if (MaternalStable) return;
             if (Rgb.Distance(Skin, environment) < 0.045)
             {
                 DifferentFor = 0;
@@ -476,7 +551,7 @@ namespace Znake
                 return;
 
             Rgb shade = Rgb.Mix(Skin, StressColor, Numbers.Unit(Express(Gene.ShedShift, night)));
-            if (HasStressColor && Rgb.Distance(shade, environment) < Rgb.Distance(Skin, environment))
+            if (!MaternalStable && HasStressColor && Rgb.Distance(shade, environment) < Rgb.Distance(Skin, environment))
             {
                 Skin = shade;
                 Energy -= Body.Count;
@@ -500,7 +575,7 @@ namespace Znake
                 next = Affect.Calm;
 
             Gene? cause = next == Affect.Calm ? calmCause : stressCause;
-            if (next != Mood && next != Affect.Neutral && cause.HasValue)
+            if (!MaternalStable && next != Mood && next != Affect.Neutral && cause.HasValue)
             {
                 double magnitude = 0.08 * Express(Gene.Learning, night);
                 double delta = LearningDelta(next == Affect.Calm, magnitude, Genes[Gene.LearningOffset]);
@@ -621,6 +696,8 @@ namespace Znake
                     Body.Clear();
                     LayerOrder.Clear();
                     SegmentOpacities = null;
+                    ClearTail();
+                    SplitTailPass = false;
                     return exposure;
                 }
                 int jumpUnits = Math.Max(jumpHeight, boosted ? 1 : 0);
@@ -665,14 +742,14 @@ namespace Znake
                 else if (PendingGrowth > 0)
                 {
                     PendingGrowth--;
-                    if (SegmentOpacities != null) SegmentOpacities.Add(null);
+                    GrowAfterMove(1);
                 }
                 else if (FruitGrowthAwards != null && FruitGrowthAwards.Count > 0)
                     GrowFromFruit();
                 else if (TailGrowthWait == 0)
                 {
                     TailGrowthWait = null;
-                    if (SegmentOpacities != null) SegmentOpacities.Add(null);
+                    GrowAfterMove(1);
                     Stress = Math.Min(Capacity(night), Stress + TailStress(Gene.TailGrowthCost, night));
                     ActivateGene(Gene.TailGrowthWindow);
                     ActivateGene(Gene.TailGrowthCost);
@@ -771,16 +848,16 @@ namespace Znake
 
         private bool HasSplitTailAt(Cell point)
         {
-            return SplitTailOpacity.HasValue && Body.Count > 0 && Body[Body.Count - 1].Equals(point);
+            return SplitTailPass && Body.Count > 0 && Body[Body.Count - 1].Equals(point);
         }
 
         private void DropTail(bool moved = false)
         {
             int tail = Body.Count - 1;
             Body.RemoveAt(tail);
-            SplitTailOpacity = null;
+            SplitTailPass = false;
             if (LayerOrder != null) LayerOrder.RemoveAt(tail);
-            if (!moved && SegmentOpacities != null) SegmentOpacities.RemoveAt(tail);
+            if (!moved || Body.Count == 0) ClearTail();
         }
 
         private LightResponse SenseBody(ColorField field, double night, SaverRandom random, bool homeAffinity,
@@ -956,10 +1033,32 @@ namespace Znake
     }
 
     [DataContract]
+    internal sealed class LegacyTailRecord
+    {
+        [DataMember] public List<Cell> Body;
+        [DataMember(EmitDefaultValue=false)] public List<long> Layers;
+        [DataMember(EmitDefaultValue=false)] public List<double?> Opacities;
+        [DataMember(EmitDefaultValue=false)] public double? SplitHead;
+        [DataMember(EmitDefaultValue=false)] public double? SplitTail;
+    }
+
+    [DataContract]
     internal sealed class FruitGrowthAward
     {
         internal BigInteger WholeSquares { get; private set; }
         [DataMember(Name = "partialSquare", EmitDefaultValue = false)] internal double PartialSquare { get; private set; }
+        private BigInteger? exactPartial;
+        [DataMember(Name="partialUnits",EmitDefaultValue=false)]
+        private string SavedPartialUnits { get { return LengthArithmetic.Encode(exactPartial); } set { exactPartial=LengthArithmetic.Decode(value); } }
+        internal bool ValidArithmetic(bool requireExact)
+        {
+            if (PartialSquare==0) return !exactPartial.HasValue;
+            if (!(PartialSquare>0 && PartialSquare<1)) return false;
+            if (!exactPartial.HasValue) return !requireExact;
+            return exactPartial.Value>0 && exactPartial.Value<LengthArithmetic.One && LengthArithmetic.Fraction(exactPartial.Value)==PartialSquare;
+        }
+        internal void UpgradeArithmetic() { if (PartialSquare>0 && !exactPartial.HasValue) SetPartial(LengthArithmetic.Units(PartialSquare)); }
+        private void SetPartial(BigInteger units) { exactPartial=units.IsZero?(BigInteger?)null:units; PartialSquare=LengthArithmetic.Fraction(units); }
 
         [DataMember(Name = "wholeSquares", EmitDefaultValue = false)]
         private string SavedWholeSquares
@@ -975,23 +1074,24 @@ namespace Znake
 
         internal FruitGrowthAward(double value)
         {
-            WholeSquares = new BigInteger(value);
-            PartialSquare = value % 1;
+            BigInteger remainder;
+            WholeSquares = BigInteger.DivRem(LengthArithmetic.Units(value),LengthArithmetic.One,out remainder);
+            SetPartial(remainder);
         }
 
         internal bool HasSquares { get { return WholeSquares.Sign > 0 || PartialSquare > 0; } }
         internal bool IsValid { get { return WholeSquares.Sign >= 0 && PartialSquare >= 0 && PartialSquare < 1 && HasSquares; } }
 
-        internal double TakeSquare()
+        internal BigInteger TakeUnits()
         {
             if (WholeSquares.Sign > 0)
             {
                 WholeSquares--;
-                return 1;
+                return LengthArithmetic.One;
             }
-            double opacity = PartialSquare;
-            PartialSquare = 0;
-            return opacity;
+            BigInteger units = exactPartial ?? LengthArithmetic.Units(PartialSquare);
+            SetPartial(BigInteger.Zero);
+            return units;
         }
     }
 }

@@ -28,19 +28,15 @@ namespace Znake
                             if (!world.Contains(cell)) continue;
                             var bounds = new RectangleF(offset.X + cell.X * square + pad,
                                 offset.Y + cell.Y * square + pad, width, width);
-                            double? split = snake.SplitOpacity(index);
-                            double naturalOpacity = index == snake.Body.Count - 1
-                                ? snake.BrowserTailOpacity(night)
-                                : index == 0 ? 1 : 0.65;
-                            double alpha = snake.RenderOpacityAt(index, naturalOpacity);
-                            double fruitOpacity = snake.FruitOpacityAt(index) ?? 1;
+                            double alpha = snake.RenderOpacityAt(index,1);
+                            double fruitOpacity = alpha;
                             using (GraphicsPath shape = Rounded(bounds, Math.Max(0.5f, width * 0.20f)))
                             {
                                 tint.Color = snake.Skin.ToColor(alpha);
                                 graphics.FillPath(tint, shape);
                                 if (width >= 5.5)
                                 {
-                                    pen.Color = snake.Skin.ToColor(split.HasValue ? alpha * 0.5 : 0.5 * fruitOpacity);
+                                    pen.Color = snake.Skin.ToColor(alpha);
                                     pen.Width = Math.Min(1.5f, Math.Max(0.5f, width * 0.065f));
                                     graphics.DrawPath(pen, shape);
                                 }
@@ -48,7 +44,7 @@ namespace Znake
 
                                 bool selected = snake.Id == inspectedSnake;
                                 pen.Color = selected ? Color.FromArgb(204, Color.White) : Color.FromArgb(170, 16, 35, 44);
-                                if (split.HasValue || fruitOpacity < 1) pen.Color = Color.FromArgb((int)(pen.Color.A * alpha), pen.Color);
+                                if (fruitOpacity < 1) pen.Color = Color.FromArgb((int)(pen.Color.A * alpha), pen.Color);
                                 pen.Width = selected ? Math.Max(1.4f, width * 0.16f) : Math.Max(0.8f, width * 0.07f);
                                 graphics.DrawPath(pen, shape);
                                 Cell heading = Cell.Directions[snake.Heading];

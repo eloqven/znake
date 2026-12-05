@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.Serialization;
@@ -89,9 +89,6 @@ namespace Znake
         private const double MinimumSquareNutrients = 0.00005;
         private const double VineDeathSnakeChance = 1.0 / 987.0;
 
-        // Vine shrink multiplier, tuned by the Control Panel slider (1.0 = normal decay).
-        public static double VineShrinkRate = 1.0;
-
         public static double LifeInfluence(Genome genome, double night)
         {
             return Numbers.Unit(0.015 + 0.027 * genome.Express(Gene.Imprint, 0, night));
@@ -148,47 +145,67 @@ namespace Znake
 
         public static void Advance(World world, double seconds, double night)
         {
+            var random = new SaverRandom(world.RandomState);
+            Advance(world, seconds, night, random);
+            world.RandomState = random.State;
+        }
+
+        internal static void Advance(World world, double seconds, double night, SaverRandom random)
+        {
             foreach (Fruit fruit in world.Fruits) fruit.Remaining -= seconds;
             world.Fruits.RemoveAll(fruit => fruit.Remaining <= 0);
+            GerminateExteriorFruit(world, night);
 
             foreach (Vine vine in world.Vines)
             {
                 bool active = world.WidgetSquare == 0 || IsActive(vine);
                 int fruits = world.Fruits.Count(fruit => fruit.VineId == vine.Id);
-                double decay = (active ? DecayRate(vine.Genes, night, fruits) : 0.05) * seconds * VineShrinkRate;
+                double decay = (active ? DecayRate(vine.Genes, night, fruits) : 0.05) * seconds * (world.VineShrinkRate ?? 1.0);
+
+                double recovery = world.VineRegeneration && active && fruits == 0 && world.Field != null
+                    ? Math.Max(0, vine.Genes.Express(Gene.SquareRecovery, 0, night)) : 0;
 
                 // Track squares lost this turn so the vine remembers its last 2 squares.
                 var removedSquares = new List<VineSquare>();
                 foreach (VineSquare square in vine.Squares)
                 {
                     square.Nutrients = Math.Max(0, square.Nutrients - square.Peak * decay);
+                    if (recovery > 0 && world.Field.Contains(square.Position))
+                    {
+                        double compatibility = Numbers.Unit(1 - Rgb.Distance(square.Tone, world.Field.BackgroundAt(square.Position)));
+                        double fraction = Numbers.Unit(recovery * compatibility * seconds);
+                        square.Nutrients = Math.Min(square.Peak, square.Nutrients + square.Peak * fraction);
+                    }
                     if (square.Nutrients <= MinimumSquareNutrients)
                         removedSquares.Add(square);
                 }
                 foreach (VineSquare square in removedSquares)
-                {
-                    vine.Squares.Remove(square);
-                    vine.LastSquare2 = vine.LastSquare1;
-                    vine.LastSquare1 = square.Position;
-                }
+                    RemoveSquare(vine, square);
 
                 if (fruits > 0) vine.TurnsSinceFruitOrDeath = 0;
                 else vine.TurnsSinceFruitOrDeath += seconds;
 
-                if (world.WidgetSquare != 0 && !IsActive(vine))
+                // Vines never die — they only shrink. An empty vine persists and may birth a snake.
+                // Rebirth must be checked before the widget inactivity gate: an empty vine is
+                // inactive by definition but still retains its final two coordinates.
+                if (vine.Squares.Count == 0)
                 {
-                    vine.Inactive = true;
+                    Cell head, tail;
+                    int heading;
+                    if (TryRebirthBody(world, vine, out head, out tail, out heading) &&
+                        random.Next() < VineDeathSnakeChance)
+                    {
+                        SpawnSnakeFromVine(world, vine, head, tail, heading);
+                        // Consume this footprint once. Keep the owner record for
+                        // surviving fruits; new tissue can establish a new footprint.
+                        vine.LastSquare1 = vine.LastSquare2 = null;
+                    }
                     continue;
                 }
 
-                // Vines never die — they only shrink. An empty vine persists and may birth a snake.
-                if (vine.Squares.Count == 0)
+                if (world.WidgetSquare != 0 && !IsActive(vine))
                 {
-                    if (world.RandomState % 987u == 0 &&
-                        vine.LastSquare1.HasValue && vine.LastSquare2.HasValue)
-                    {
-                        SpawnSnakeFromVine(world, vine, vine.LastSquare1.Value, vine.LastSquare2.Value);
-                    }
+                    vine.Inactive = true;
                     continue;
                 }
 
@@ -201,27 +218,41 @@ namespace Znake
             world.Vines.RemoveAll(vine => vine.Genes == null || !vine.FruitColor.IsValid());
         }
 
-        private static void SpawnSnakeFromVine(World world, Vine vine, Cell square1, Cell square2)
+        private static bool TryRebirthBody(World world, Vine vine, out Cell head, out Cell tail, out int heading)
         {
-            // The last two squares become a new 2-tile snake with the vine's genes and color.
-            var body = new List<Cell> { square1, square2 };
-            int heading = 0;
-            var dx = square2.X - square1.X;
-            var dy = square2.Y - square1.Y;
-            for (int d = 0; d < Cell.Directions.Length; d++)
+            head = tail = default(Cell); heading = 0;
+            if (!vine.LastSquare1.HasValue || !vine.LastSquare2.HasValue) return false;
+            head = vine.LastSquare1.Value;
+            Cell remembered = vine.LastSquare2.Value;
+            if (!world.Contains(head))
             {
-                if (Cell.Directions[d].X == dx && Cell.Directions[d].Y == dy)
-                {
-                    heading = d;
-                    break;
-                }
+                if (!world.Contains(remembered)) return false;
+                Cell oldHead = head; head = remembered; remembered = oldHead;
             }
+            int best = Int32.MaxValue;
+            for (int direction = 0; direction < Cell.Directions.Length; direction++)
+            {
+                Cell adjacent = world.MoveDestination(head, direction);
+                if (!world.Contains(adjacent) || adjacent.Equals(head)) continue;
+                int distance = world.BoardDistance(adjacent, remembered);
+                if (distance >= best) continue;
+                best = distance;
+                tail = adjacent;
+                heading = (direction + 2) % Cell.Directions.Length;
+            }
+            return best != Int32.MaxValue;
+        }
+
+        private static void SpawnSnakeFromVine(World world, Vine vine, Cell square1, Cell square2, int heading)
+        {
+            var body = new List<Cell> { square1, square2 };
             var snake = new Snake(world.NewId(), false, vine.Genes.Copy(), vine.FruitColor, body, heading)
             {
                 StaysInArena = world.WidgetSquare != 0,
                 Speed = 1
             };
-            snake.RollColorMutation(null);
+            // Rebirth is exact inheritance. Avoid a mutation draw here: the previous null
+            // RNG crashed the tick, while a new draw would perturb deterministic replay state.
             if (world.NextLayerOrder > 0) world.PlaceInitialLayers(snake);
             world.Snakes.Add(snake);
         }
@@ -252,19 +283,92 @@ namespace Znake
                 if (FreeFruitCell(world, square.Position)) { point = square.Position; break; }
             }
             if (!point.HasValue)
-            {
-                foreach (VineSquare square in vine.Squares)
-                {
-                    point = FreeNeighbor(square.Position, next => FreeFruitCell(world, next));
-                    if (point.HasValue) break;
-                }
-            }
+                point = ExteriorFruitCell(world, vine);
             if (!point.HasValue) return;
 
             double remaining = (stock - FruitNutrients) / stock;
             foreach (VineSquare square in vine.Squares) square.Nutrients *= remaining;
-            vine.Squares.RemoveAll(square => square.Nutrients <= MinimumSquareNutrients);
+            foreach (VineSquare square in vine.Squares.Where(square => square.Nutrients <= MinimumSquareNutrients).ToArray())
+                RemoveSquare(vine, square);
             world.Fruits.Add(new Fruit(world.NewId(), vine, point.Value, 62 + 24 * capacity));
+        }
+
+        // Preserve the established one-cell fallback for a temporarily blocked vine.
+        // Once every tissue cell carries fruit, search in breadth-first order through
+        // surviving fruit of this vine, extending the fruit frontier one cell at a time.
+        private static Cell? ExteriorFruitCell(World world, Vine vine)
+        {
+            var tissue = new HashSet<Cell>(world.Vines.SelectMany(v => v.Squares).Select(s => s.Position));
+            var fruitCells = new HashSet<Cell>(world.Fruits.Select(f => f.Position));
+            var ownExterior = new HashSet<Cell>(world.Fruits.Where(f => !f.Antifruit &&
+                f.VineId == vine.Id && !tissue.Contains(f.Position)).Select(f => f.Position));
+            bool saturated = vine.Squares.All(s => fruitCells.Contains(s.Position));
+            var visited = new HashSet<Cell>();
+            var frontier = new Queue<Cell>();
+            foreach (VineSquare square in vine.Squares)
+                if (visited.Add(square.Position)) frontier.Enqueue(square.Position);
+            while (frontier.Count > 0)
+            {
+                Cell origin = frontier.Dequeue();
+                foreach (Cell direction in Cell.Directions)
+                {
+                    Cell next = origin.Move(direction);
+                    if (!world.Contains(next) || tissue.Contains(next) || !visited.Add(next)) continue;
+                    if (!fruitCells.Contains(next) && !world.IsOccupied(next)) return next;
+                    if (saturated && ownExterior.Contains(next)) frontier.Enqueue(next);
+                }
+            }
+            return null;
+        }
+
+        // All germination decisions use the same post-expiry snapshot: no within-tick
+        // chain reactions, no borrowing fruit from another vine, and no antifruit.
+        // A fruit has already cost one nutrient; convert that fruit into one tissue
+        // cell rather than duplicating its nutrition. Other supporting fruits remain
+        // available unless they independently qualify as germination centers.
+        private static void GerminateExteriorFruit(World world, double night)
+        {
+            if (world.Fruits.Count < 3) return;
+            var tissue = new HashSet<Cell>(world.Vines.SelectMany(v => v.Squares).Select(s => s.Position));
+            var exterior = new Dictionary<Cell, Fruit>();
+            foreach (Fruit fruit in world.Fruits)
+                if (!fruit.Antifruit && !tissue.Contains(fruit.Position) && !exterior.ContainsKey(fruit.Position))
+                    exterior.Add(fruit.Position, fruit);
+            if (exterior.Count < 3) return;
+            var owners = world.Vines.ToDictionary(v => v.Id);
+            var sprouts = new List<Fruit>();
+            foreach (Fruit fruit in world.Fruits)
+            {
+                Fruit atCell;
+                if (!exterior.TryGetValue(fruit.Position, out atCell) || atCell != fruit ||
+                    !owners.ContainsKey(fruit.VineId)) continue;
+                int neighbors = 0;
+                foreach (Cell direction in Cell.Directions)
+                {
+                    Fruit adjacent;
+                    if (exterior.TryGetValue(fruit.Position.Move(direction), out adjacent) &&
+                        adjacent.VineId == fruit.VineId) neighbors++;
+                }
+                if (neighbors >= 2) sprouts.Add(fruit);
+            }
+            if (sprouts.Count == 0) return;
+            foreach (Fruit fruit in sprouts)
+            {
+                Vine owner = owners[fruit.VineId];
+                owner.Squares.Add(new VineSquare(fruit.Position, owner.FruitColor, FruitNutrients));
+                owner.Inactive = false;
+                owner.TurnsSinceFruitOrDeath = 0;
+            }
+            var consumed = new HashSet<Fruit>(sprouts);
+            world.Fruits.RemoveAll(f => consumed.Contains(f));
+            MergeTouchingVines(world, night);
+        }
+
+        private static void RemoveSquare(Vine vine, VineSquare square)
+        {
+            vine.Squares.Remove(square);
+            vine.LastSquare2 = vine.LastSquare1;
+            vine.LastSquare1 = square.Position;
         }
 
         public static void Decompose(World world, Snake donor, Cell death, double night)

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -85,6 +85,7 @@ namespace Znake.Replay
         [DataMember(Name = "visionRadius")] public double VisionRadius;
         [DataMember(Name = "babyRadius")] public double? BabyRadius;
         [DataMember(Name = "opacities")] public List<double> Opacities;
+        [DataMember(Name = "tailFraction")] public double? TailFraction;
         [DataMember(Name = "red")] public int Red;
         [DataMember(Name = "green")] public int Green;
         [DataMember(Name = "blue")] public int Blue;
@@ -92,6 +93,11 @@ namespace Znake.Replay
 
         internal double Opacity(int index)
         {
+            if (TailFraction.HasValue)
+            {
+                if (!(TailFraction.Value > 0 && TailFraction.Value <= 1)) throw new InvalidDataException("Invalid canonical tail fraction.");
+                return index == Points.Count-1 ? TailFraction.Value : 1;
+            }
             return Opacities == null || index >= Opacities.Count ? 1 : Numbers.Unit(Opacities[index]);
         }
     }
@@ -127,8 +133,11 @@ namespace Znake.Replay
         {
             string log = null, output = null, frames = null, backgroundOverride = null;
             string encoder = "auto";
-            double hold = 1.0, fps = 12.5, speed = 1.0;
+            double hold = 1.0, fps = 30.0, speed = 1.0;
+            FrameRatio ratio = FrameRatio.Parse("1");
+            bool ratioSet = false, legacy = false, fpsSet = false, legacyHints = false;
             bool keepFrames = false, visionOverlay = false, gameTime = false;
+            int statsOpacity = 0;
 
             try
             {
@@ -140,12 +149,15 @@ namespace Znake.Replay
                         case "--out": output = Next(args, ref index); break;
                         case "--frames": frames = Next(args, ref index); break;
                         case "--background": backgroundOverride = Next(args, ref index); break;
-                        case "--hold": hold = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); break;
-                        case "--fps": fps = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); break;
-                        case "--speed": speed = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); break;
-                        case "--game-time": gameTime = true; break;
+                        case "--hold": hold = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); legacyHints = true; break;
+                        case "--fps": fps = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); fpsSet = true; break;
+                        case "--speed":
+                        case "--legacy-speed": speed = Double.Parse(Next(args, ref index), CultureInfo.InvariantCulture); legacy = true; break;
+                        case "--ticks-per-frame": ratio = FrameRatio.Parse(Next(args, ref index)); ratioSet = true; break;
+                        case "--game-time": gameTime = true; legacyHints = true; break;
                         case "--encoder": encoder = Next(args, ref index).ToLowerInvariant(); break;
                         case "--vision": visionOverlay = true; break;
+                        case "--stats-background-opacity": statsOpacity = Int32.Parse(Next(args, ref index), CultureInfo.InvariantCulture); if(statsOpacity<0 || statsOpacity>100) throw new ArgumentOutOfRangeException("stats-background-opacity"); break;
                         case "--keep-frames": keepFrames = true; break;
                         default:
                             Console.Error.WriteLine("Unknown argument: " + args[index]);
@@ -169,9 +181,12 @@ namespace Znake.Replay
                 Console.Error.WriteLine("No show log at " + log);
                 return 1;
             }
-            if (hold <= 0) hold = 1;
-            if (fps <= 0) fps = 12.5;
-            if (speed <= 0) speed = 1.0;
+            if (ratioSet && legacy) { Console.Error.WriteLine("Choose --ticks-per-frame or --legacy-speed, not both."); return 2; }
+            legacy |= !ratioSet && legacyHints;
+            if (legacy && !fpsSet) fps = 12.5;
+            if (!FrameRatio.PositiveFinite(fps) || !FrameRatio.PositiveFinite(speed) || !FrameRatio.PositiveFinite(hold))
+            { Console.Error.WriteLine("FPS, hold and legacy speed must be positive and finite."); return 2; }
+            if (legacy) Console.WriteLine("Legacy playback compatibility mode; missing recorded states are not reconstructed.");
 
             string folder = Path.GetDirectoryName(Path.GetFullPath(log));
             if (output == null) output = Path.Combine(folder, "show-replay.mp4");
@@ -187,8 +202,10 @@ namespace Znake.Replay
             string backgroundPath = backgroundOverride != null
                 ? (backgroundOverride == "none" ? null : backgroundOverride)
                 : (start.Background == null ? null : Path.Combine(folder, start.Background));
+            if (!legacy)
+                return EncodeFrameReplay(log,start,backgroundPath,output,fps,ratio,encoder,visionOverlay,statsOpacity);
             if (start.UntilExtinction && !keepFrames)
-                return EncodeExtinctionReplay(snapshots, start, backgroundPath, output, fps, speed, encoder, visionOverlay);
+                return EncodeExtinctionReplay(snapshots, start, backgroundPath, output, fps, speed, encoder, visionOverlay,statsOpacity);
 
             List<Record> scenes = snapshots
                 .OrderBy(record => record.VisibleSeconds)
@@ -248,9 +265,10 @@ namespace Znake.Replay
                 {
                     string path = FramePath(frames, index);
                     using (Bitmap frame = new Bitmap(background.Width, background.Height, PixelFormat.Format32bppArgb))
-                    using (Graphics graphics = Graphics.FromImage(frame))
                     {
-                        outlines += PaintFrame(graphics, background, start, scenes[index], visionOverlay);
+                        using (Graphics graphics = Graphics.FromImage(frame))
+                            outlines += PaintFrame(graphics, background, start, scenes[index], visionOverlay);
+                        PaintNumericHud(frame,start,scenes[index],statsOpacity);
                         frame.Save(path, ImageFormat.Png);
                     }
                     if (index % 100 == 0 || index == scenes.Count - 1)
@@ -309,8 +327,114 @@ namespace Znake.Replay
             return 0;
         }
 
+        // Collapse duplicate snapshots of the same tick (regular finalization/resume), retaining the last state.
+        // Never reconstruct a missing tick from sparse recordings.
+        internal static IEnumerable<Record> FrameScenes(IEnumerable<Record> records, long initialTick)
+        {
+            Record pending = null;
+            FallFlash flash = null;
+            foreach (Record record in records)
+            {
+                if (record.Type == "fall") { flash = record.FallFlash; continue; }
+                if (record.Type != "snapshot" && record.Type != "complete") continue;
+                if (pending == null)
+                {
+                    if (record.Tick != initialTick) throw new InvalidDataException("Missing initial tick " + initialTick + ".");
+                }
+                else if (record.Tick != pending.Tick)
+                {
+                    if (record.Tick != pending.Tick + 1)
+                        throw new InvalidDataException("Sparse or out-of-order recording: missing tick after " + pending.Tick +
+                            ". Use --legacy-speed for sparse logs; missing states cannot be reconstructed.");
+                    // A completed segment followed by a resumed tick is no longer the final scene.
+                    pending.Complete = false;
+                    yield return pending;
+                }
+                else if (record.FallFlash == null) record.FallFlash = pending.FallFlash;
+                if (record.FallFlash == null && flash != null && flash.Tick == record.Tick) record.FallFlash = flash;
+                pending = record;
+            }
+            if (pending == null) throw new InvalidDataException("The log has no scene snapshots.");
+            yield return pending;
+        }
+
+        internal static long FrameTimeline(IEnumerable<Record> scenes, long initialTick, FrameRatio ratio,
+            Action<Record,long> writeFrames)
+        {
+            Record last = null;
+            long count = 0;
+            foreach (Record scene in scenes)
+            {
+                if (last != null)
+                {
+                    long next = ratio.FirstFrame(checked(scene.Tick - initialTick));
+                    long copies = next - count;
+                    if (copies > 0) writeFrames(last,copies);
+                    count = next;
+                }
+                last = scene;
+            }
+            if (last == null) throw new InvalidDataException("No frame scenes.");
+            // The final recorded state is always emitted exactly once, even when the ratio skips it.
+            writeFrames(last,1);
+            return checked(count+1);
+        }
+
+        private static int EncodeFrameReplay(string log, Record start, string backgroundPath,
+            string output, double fps, FrameRatio ratio, string encoder, bool visionOverlay, int statsOpacity)
+        {
+            string temporary = output + "." + Guid.NewGuid().ToString("N") + ".mp4";
+            try
+            {
+                // Refuse a live writer and hold the read lock across validation and streaming.
+                using (var stable = new FileStream(log,FileMode.Open,FileAccess.Read,FileShare.Read))
+                {
+                    RenderProgress.Emit("validate",0,0,"",0);
+                    var validationClock=Stopwatch.StartNew();
+                    Record last = FrameScenes(ReadLog(log,true),start.InitialTick).Last();
+                    Console.WriteLine("Replay validation seconds: "+validationClock.Elapsed.TotalSeconds.ToString("F3",CultureInfo.InvariantCulture));
+                    long count = ratio.FrameCount(checked(last.Tick-start.InitialTick));
+                    Console.WriteLine("Frame-relative replay: " + count + " frames, ticks/frame " + ratio +
+                        ", " + fps.ToString("R",CultureInfo.InvariantCulture) + " FPS; final tick " + last.Tick);
+                    if (count > 100000 || fps > 120)
+                        Console.Error.WriteLine("Warning: large export; rendering may take substantial time and disk space.");
+                    string ffmpeg = FindFfmpeg();
+                    if (ffmpeg == null) throw new InvalidOperationException("ffmpeg is required for frame-relative replay.");
+                    string codec;
+                    using (Bitmap background = LoadBackground(backgroundPath,start))
+                    {
+                        RenderProgress.Emit("select",0,count,encoder,0);
+                        codec = SelectCodec(ffmpeg,encoder);
+                        int exit = StreamEncode(ffmpeg,FrameScenes(ReadLog(log,true),start.InitialTick),start,
+                            background,temporary,fps,1,codec,visionOverlay,statsOpacity,ratio,count);
+                        if (exit != 0 && codec != "libx264")
+                        {
+                            codec="libx264";
+                            RenderProgress.Emit("retry",0,count,codec,0);
+                            exit = StreamEncode(ffmpeg,FrameScenes(ReadLog(log,true),start.InitialTick),start,
+                                background,temporary,fps,1,codec,visionOverlay,statsOpacity,ratio,count);
+                        }
+                        if (exit != 0) return exit;
+                        RenderProgress.Emit("finalize",count,count,codec,0);
+                    }
+                    if (File.Exists(output)) File.Replace(temporary,output,null); else File.Move(temporary,output);
+                    File.WriteAllText(output + ".render.json",
+                        "{\"timeline\":\"ticks-per-frame\",\"fps\":" + fps.ToString("R",CultureInfo.InvariantCulture) +
+                        ",\"ticksPerFrame\":\"" + ratio + "\",\"initialTick\":" + start.InitialTick.ToString(CultureInfo.InvariantCulture) +
+                        ",\"finalTick\":" + last.Tick.ToString(CultureInfo.InvariantCulture) +
+                        ",\"frameCount\":" + count.ToString(CultureInfo.InvariantCulture) +
+                        ",\"actualEncoder\":\"" + codec + "\"}", new UTF8Encoding(false));
+                    RenderProgress.Emit("complete",count,count,codec,0);
+                    Console.WriteLine("wrote " + output);
+                }
+                return 0;
+            }
+            catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+
         private static int EncodeExtinctionReplay(IEnumerable<Record> scenes, Record start, string backgroundPath,
-            string output, double fps, double speed, string encoder, bool visionOverlay)
+            string output, double fps, double speed, string encoder, bool visionOverlay, int statsOpacity)
         {
             string ffmpeg = FindFfmpeg();
             if (ffmpeg == null)
@@ -326,11 +450,11 @@ namespace Znake.Replay
                 {
                     string codec = SelectCodec(ffmpeg, encoder);
                     Console.WriteLine("Streaming " + start.Cast + "-snake replay with " + codec);
-                    int exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, codec, visionOverlay);
+                    int exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, codec, visionOverlay,statsOpacity);
                     if (exit != 0 && codec != "libx264")
                     {
                         Console.WriteLine("GPU encoder exited with " + exit + ". Retrying with libx264.");
-                        exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, "libx264", visionOverlay);
+                        exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, "libx264", visionOverlay,statsOpacity);
                     }
                     if (exit != 0) return exit;
                 }
@@ -351,13 +475,13 @@ namespace Znake.Replay
         }
 
         private static int StreamEncode(string ffmpeg, IEnumerable<Record> scenes, Record start, Bitmap background,
-            string output, double fps, double speed, string codec, bool visionOverlay)
+            string output, double fps, double speed, string codec, bool visionOverlay, int statsOpacity, FrameRatio ratio = null, long expectedFrames = 0)
         {
             string dimensions = background.Width + "x" + background.Height;
-            string filter = dimensions == "1920x1080" ? "" :
+            string filter = ratio != null && !start.UntilExtinction ? " -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\"" : dimensions == "1920x1080" ? "" :
                 " -vf \"scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1\"";
             string arguments = "-hide_banner -loglevel error -y -f rawvideo -pixel_format bgra -video_size " + dimensions +
-                " -framerate " + fps.ToString("0.###", CultureInfo.InvariantCulture) + " -i pipe:0" + filter +
+                " -framerate " + fps.ToString("R", CultureInfo.InvariantCulture) + " -i pipe:0" + filter +
                 " -pix_fmt yuv420p " + String.Join(" ", BuildEncoderArgs(codec)) + " -movflags +faststart \"" + output + "\"";
             var info = new ProcessStartInfo(ffmpeg, arguments)
             {
@@ -368,6 +492,10 @@ namespace Znake.Replay
             using (Process process = Process.Start(info))
             {
                 IOException pipeError = null;
+                var renderClock=Stopwatch.StartNew();
+                long paintTicks=0, copyTicks=0, pipeTicks=0, lastReport=0;
+                long framesWritten = 0;
+                if(ratio!=null) RenderProgress.Emit("frames",0,expectedFrames,codec,0);
                 try
                 {
                     using (Stream input = process.StandardInput.BaseStream)
@@ -375,27 +503,54 @@ namespace Znake.Replay
                     {
                         var pixels = new byte[checked(frame.Width * frame.Height * 4)];
                         Record painted = null;
-                        long framesWritten = 0;
                         long outlines = 0;
-                        StreamTimeline(scenes, fps, speed, (scene, copies) =>
+                        Action<Record,long> emit = (scene, copies) =>
                         {
                             if (painted != scene)
                             {
+                                long begin=Stopwatch.GetTimestamp();
                                 using (Graphics graphics = Graphics.FromImage(frame))
                                     outlines += PaintFrame(graphics, background, start, scene, visionOverlay);
+                                PaintNumericHud(frame,start,scene,statsOpacity);
+                                paintTicks+=Stopwatch.GetTimestamp()-begin;
+                                begin=Stopwatch.GetTimestamp();
                                 CopyPixels(frame, pixels);
+                                copyTicks+=Stopwatch.GetTimestamp()-begin;
                                 painted = scene;
                             }
-                            for (long copy = 0; copy < copies; copy++) input.Write(pixels, 0, pixels.Length);
-                            framesWritten += copies;
+                            for (long copy = 0; copy < copies; copy++)
+                            {
+                                long begin=Stopwatch.GetTimestamp();
+                                input.Write(pixels, 0, pixels.Length);
+                                pipeTicks+=Stopwatch.GetTimestamp()-begin;
+                                framesWritten++;
+                                long elapsed=renderClock.ElapsedMilliseconds;
+                                if(ratio!=null && (elapsed-lastReport>=250 || framesWritten==expectedFrames))
+                                {
+                                    RenderProgress.Emit("frames",framesWritten,expectedFrames,codec,elapsed);
+                                    lastReport=elapsed;
+                                }
+                            }
                             if (framesWritten % 250 < copies || scene.Complete)
                                 Console.WriteLine("streamed " + framesWritten + " frames through tick " + scene.Tick);
-                        }, start.InitialTick);
+                        };
+                        if (ratio == null) StreamTimeline(scenes,fps,speed,emit,start.InitialTick);
+                        else if (FrameTimeline(scenes,start.InitialTick,ratio,emit) != expectedFrames || framesWritten != expectedFrames)
+                            throw new InvalidDataException("Frame count changed during export.");
                         Console.WriteLine("Drawn vision outlines: " + outlines);
                     }
                 }
                 catch (IOException error) { pipeError = error; }
-                finally { process.WaitForExit(); }
+                finally
+                {
+                    if(ratio!=null && framesWritten==expectedFrames)
+                        RenderProgress.Emit("finalize",framesWritten,expectedFrames,codec,renderClock.ElapsedMilliseconds);
+                    process.WaitForExit();
+                }
+                Console.WriteLine(String.Format(CultureInfo.InvariantCulture,
+                    "Replay timing seconds: total={0:F3} paint={1:F3} readback={2:F3} pipe={3:F3} frames={4} codec={5}",
+                    renderClock.Elapsed.TotalSeconds,(double)paintTicks/Stopwatch.Frequency,
+                    (double)copyTicks/Stopwatch.Frequency,(double)pipeTicks/Stopwatch.Frequency,framesWritten,codec));
                 if (pipeError != null && process.ExitCode == 0) throw pipeError;
                 return process.ExitCode;
             }
@@ -626,15 +781,11 @@ namespace Znake.Replay
             return args[++index];
         }
 
-        private static IEnumerable<Record> ReadLog(string path)
+        internal static IEnumerable<Record> ReadLog(string path, bool strict = false)
         {
             var serializer = new DataContractJsonSerializer(typeof(Record));
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (var reader = new StreamReader(file, Encoding.UTF8))
+            foreach (string line in ReplayLogBlock.ReadLines(path))
             {
-                string line;
-                while ((line = reader.ReadLine()) != null)
-                {
                     if (String.IsNullOrWhiteSpace(line)) continue;
                     Record record;
                     try
@@ -644,11 +795,11 @@ namespace Znake.Replay
                     }
                     catch (SerializationException)
                     {
-                        // A live writer can leave the final line incomplete; keep what is complete.
+                        // A live writer can leave the final line incomplete; legacy keeps what is complete.
+                        if (strict) throw new InvalidDataException("Malformed frame-relative replay record.");
                         continue;
                     }
                     if (record != null) yield return record;
-                }
             }
         }
 
@@ -710,7 +861,7 @@ namespace Znake.Replay
                 {
                     if (body.Points == null || body.Points.Count == 0) continue;
                     Color skin = Color.FromArgb(255, Clamp(body.Red), Clamp(body.Green), Clamp(body.Blue));
-                    Color head = Lighten(skin, 0.25f);
+                    Color head = body.TailFraction.HasValue ? skin : Lighten(skin, 0.25f);
                     for (int index = 0; index < body.Points.Count; index++)
                     {
                         Mark point = body.Points[index];
@@ -730,7 +881,6 @@ namespace Znake.Replay
                     DrawEyes(graphics, body, offsetX, offsetY, square);
                 }
 
-            DrawHud(graphics, start, scene, square);
             if (scene.FallFlash != null)
                 foreach (Cell landing in scene.FallFlash.Landings)
                     graphics.FillRectangle(Brushes.White, offsetX + landing.X * square, offsetY + landing.Y * square, square, square);
@@ -791,31 +941,53 @@ namespace Znake.Replay
             }
         }
 
-        private static void DrawHud(Graphics graphics, Record start, Record scene, int square)
+        internal static void PaintNumericHud(Bitmap frame, Record start, Record scene, int opacity)
         {
-            int x = start.Display == null ? 24 : start.Display.X + 24;
-            int y = start.Display == null ? 20 : start.Display.Y + 20;
-            float size = Math.Max(14, square * 0.82f);
-            using (var panel = new SolidBrush(Color.FromArgb(170, 8, 12, 12)))
-                graphics.FillRectangle(panel, x - 10, y - 8, 640, 124);
-            using (var titleFont = new Font("Consolas", size + 2, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (var font = new Font("Consolas", size, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (var muted = new SolidBrush(Color.FromArgb(190, 220, 226, 210)))
-            using (var bright = new SolidBrush(Color.FromArgb(245, 238, 244, 232)))
-            using (var accent = new SolidBrush(Color.FromArgb(255, 150, 224, 168)))
+            int x = Math.Max(0, start.Display == null ? 14 : start.Display.X + 14);
+            int y = Math.Max(0, start.Display == null ? 12 : start.Display.Y + 12);
+            if (x >= frame.Width || y >= frame.Height) return;
+            float size = Math.Max(14, start.Square * 0.82f);
+            string[] lines = {
+                scene.Moves.ToString("N0", CultureInfo.InvariantCulture) + "    " + scene.Population,
+                scene.MovesPerSecond.ToString("F1", CultureInfo.InvariantCulture) + "    " + scene.Tick.ToString("N0", CultureInfo.InvariantCulture),
+                FormatTime(scene.VisibleSeconds) + (start.RunSeconds > 0 ? " / " + FormatTime(start.RunSeconds) : "")
+            };
+            using(var font = new Font("Consolas",size,FontStyle.Bold,GraphicsUnit.Pixel))
             {
-                int cast = start.Cast > 0 ? start.Cast : 55;
-                string outcome = scene.Complete ? (start.UntilExtinction ? " EXTINCT" : " COMPLETE") : "";
-                graphics.DrawString(cast + "-SNAKE SHOW" + outcome,
-                    titleFont, accent, x, y);
-                graphics.DrawString("MOVES " + scene.Moves.ToString("N0", CultureInfo.InvariantCulture) +
-                    "    SNAKES " + scene.Population, font, bright, x, y + 28);
-                graphics.DrawString(scene.MovesPerSecond.ToString("F1", CultureInfo.InvariantCulture) +
-                    " MOVES/S    TICK " + scene.Tick.ToString("N0", CultureInfo.InvariantCulture),
-                    font, bright, x, y + 54);
-                string time = "TIME " + FormatTime(scene.VisibleSeconds);
-                if (start.RunSeconds > 0) time += " / " + FormatTime(start.RunSeconds);
-                graphics.DrawString(time, font, muted, x, y + 80);
+                int w=1, h=(int)Math.Ceiling(size*1.5f)*lines.Length+12;
+                using(var g=Graphics.FromImage(frame))
+                    foreach(string line in lines) w=Math.Max(w,(int)Math.Ceiling(g.MeasureString(line,font).Width)+16);
+                w=Math.Min(w,frame.Width-x);h=Math.Min(h,frame.Height-y);
+                if(w<=0||h<=0)return;
+                using(var mask=new Bitmap(w,h,PixelFormat.Format32bppArgb))
+                {
+                    using(var g=Graphics.FromImage(mask))
+                    {
+                        g.Clear(Color.Black);
+                        g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        for(int i=0;i<lines.Length;i++)g.DrawString(lines[i],font,Brushes.White,8,6+i*(int)Math.Ceiling(size*1.5f));
+                    }
+                    var dest=frame.LockBits(new Rectangle(x,y,w,h),ImageLockMode.ReadWrite,PixelFormat.Format32bppArgb);
+                    try {
+                        var m=mask.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+                        try {
+                            unsafe {
+                                int a=Math.Max(0,Math.Min(100,opacity));
+                                for(int row=0;row<h;row++){
+                                    byte* d=(byte*)dest.Scan0+row*dest.Stride;
+                                    byte* p=(byte*)m.Scan0+row*m.Stride;
+                                    for(int col=0;col<w;col++,d+=4,p+=4){
+                                        int k=p[0];
+                                        for(int c=0;c<3;c++){
+                                            int v=(d[c]*(100-a)+(c==2?8:12)*a+50)/100;
+                                            d[c]=(byte)((v*(255-k)+(255-v)*k+127)/255);
+                                        }
+                                    }
+                                }
+                            }
+                        } finally { mask.UnlockBits(m); }
+                    } finally { frame.UnlockBits(dest); }
+                }
             }
         }
 

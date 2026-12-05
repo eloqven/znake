@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -28,24 +28,25 @@ namespace Znake.ControlPanel
         private readonly Button  btnRandomSeed   = new Button  { Text = "🎲", Width = 36 };
         private readonly TextBox txtSavedSnake   = new TextBox { ReadOnly = false };
         private readonly Button  btnBrowseSnake  = new Button  { Text = "...", Width = 28 };
-        private readonly NumericUpDown nudDuration = new NumericUpDown { Minimum = 1, Maximum = 86400 * 7, DecimalPlaces = 0 };
-        private readonly NumericUpDown nudSnapshot = new NumericUpDown { Minimum = 1, Maximum = 60, DecimalPlaces = 1, Increment = 0.5m };
+        private readonly NumericUpDown nudDuration = new NumericUpDown { Minimum = 0, Maximum = 86400 * 7, DecimalPlaces = 0 };
+        private readonly NumericUpDown nudSnapshot = new NumericUpDown { Minimum = 1, Maximum = int.MaxValue, DecimalPlaces = 0, Increment = 1 };
         private readonly NumericUpDown nudPace    = new NumericUpDown { Minimum = 0, Maximum = 1000, DecimalPlaces = 1, Increment = 0.1m };
         private readonly ComboBox cmbSpawn       = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90 };
         private readonly ComboBox cmbDevice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 325 };
-        private readonly CheckBox chkBrowserBerryAi = new CheckBox { Text = "Browser berry AI", AutoSize = true };
+        private readonly CheckBox chkBrowserBerryAi = new CheckBox { Text = "Original Berry AI", AutoSize = true };
         private readonly CheckBox chkWrapEdges = new CheckBox { Text = "Wrap edges", AutoSize = true, Checked = true };
         private readonly CheckBox chkPreferBerryColors = new CheckBox { Text = "Prefer berry colors", AutoSize = true };
         private readonly CheckBox chkLifelongBond = new CheckBox { Text = "Lifelong family bond", AutoSize = true };
         private readonly CheckBox chkFallingDamage = new CheckBox { Text = "Falling damage", AutoSize = true };
         private readonly CheckBox chkFlashFallLanding = new CheckBox { Text = "Flash fall landing", AutoSize = true };
-        private readonly NumericUpDown nudVineShrinkRate = new NumericUpDown
-        {
-            Minimum = 0.01m, Maximum = 10m, DecimalPlaces = 2, Increment = 0.05m, Value = 1m, Width = 80
-        };
+        private readonly CheckBox chkVineRegeneration = new CheckBox { Text = "Vine regeneration (experimental)", AutoSize = true };
+        private readonly CheckBox chkIgnoreFullMoon = new CheckBox { Text = "Ignore full-moon incubation", AutoSize = true };
+        private readonly TextBox txtVineShrinkRate = new TextBox { Text = "1", Width = 100 };
         private readonly TextBox txtOutputRoot   = new TextBox { ReadOnly = false };
         private readonly Button  btnBrowseOut    = new Button  { Text = "...", Width = 28 };
-        private readonly TextBox txtCliPreview    = new TextBox { ReadOnly = true, Multiline = true, Height = 56, ScrollBars = ScrollBars.Vertical, Anchor = AnchorStyles.Left | AnchorStyles.Right };
+        private readonly RichTextBox txtCliPreview = new RichTextBox { ReadOnly = true, Multiline = true, WordWrap = true, ScrollBars = RichTextBoxScrollBars.None, DetectUrls = false, Height = 56, Anchor = AnchorStyles.Left | AnchorStyles.Right };
+        private readonly Button btnCopyCommand = new Button { Text = "Copy Command", AutoSize = true };
+        private ThemePalette currentPalette;
         private readonly Button  btnDryRun        = new Button  { Text = "Dry Run" };
         private readonly Label   lblDryResult     = new Label   { Text = "", AutoSize = true };
         private readonly TextBox txtGpuReport = new TextBox
@@ -76,12 +77,39 @@ namespace Znake.ControlPanel
 
         public void ApplyTheme(ThemePalette palette)
         {
+            currentPalette = palette;
             ThemePalette.Apply(this, palette);
+            ColorCommand();
         }
 
         public string ResolveOutputFolder()
         {
             return ResolveOutputFolder(settings.Setup.OutputRoot, settings.Setup.Seed, DateTime.Now);
+        }
+
+        private static string plannedFolder, plannedRoot;
+        private static uint plannedSeed;
+        internal static string PlannedOutput(SetupConfig cfg)
+        {
+            string root = String.IsNullOrWhiteSpace(cfg.OutputRoot) ? SetupConfig.CreateDefault().OutputRoot : cfg.OutputRoot;
+            root = Path.GetFullPath(root);
+            if (plannedFolder == null || plannedRoot != root || plannedSeed != cfg.Seed || Directory.Exists(plannedFolder))
+            {
+                plannedRoot = root; plannedSeed = cfg.Seed;
+                plannedFolder = ResolveOutputFolder(root, cfg.Seed, DateTime.Now);
+            }
+            return plannedFolder;
+        }
+        internal static string PlannedStop(string folder) { return Path.Combine(folder, "stop.signal"); }
+        internal static string PowerShellCommand(string exe, string args)
+        {
+            var command = new StringBuilder("& '" + exe.Replace("'", "''") + "'");
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(args, "\"([^\"]*)\"|([^\\s]+)"))
+            {
+                string token = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+                command.Append(" '" + token.Replace("'", "''") + "'");
+            }
+            return command.ToString();
         }
 
         public static string ResolveOutputFolder(string root, uint seed, DateTime now)
@@ -116,8 +144,9 @@ namespace Znake.ControlPanel
                 sb.Append(" --square " + cfg.Square);
             }
             else sb.Append("--continue-from \"" + sourceFolder + "\"");
-            sb.Append(" --seconds " + cfg.DurationSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
-            sb.Append(" --snapshot " + cfg.SnapshotSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+            if (cfg.DurationSeconds == 0) sb.Append(" --until-extinction");
+            else sb.Append(" --seconds " + cfg.DurationSeconds.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append(" --per-tick");
             sb.Append(cfg.SimulationDevice == "gpu" ? " --simulation-device gpu" : " --simulation-device cpu");
             if (cfg.Pace > 0)
                 sb.Append(" --pace " + cfg.Pace.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
@@ -125,8 +154,10 @@ namespace Znake.ControlPanel
             if (!resume && cfg.BrowserBerryRules != null) sb.Append(cfg.BrowserBerryRules.Arguments);
             if (!resume && cfg.FallingDamage) sb.Append(" --falling-damage");
             if (!resume && cfg.FlashFallLanding) sb.Append(" --flash-fall-landing");
-            if (cfg.VineShrinkRate > 0 && cfg.VineShrinkRate != 1.0)
-                sb.Append(" --vine-shrink-rate " + cfg.VineShrinkRate.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+            if (!resume && cfg.VineRegeneration) sb.Append(" --vine-regeneration");
+            if (!resume && cfg.IgnoreFullMoonIncubation) sb.Append(" --ignore-full-moon-incubation");
+            if (cfg.VineShrinkRate != 1.0 || (sourceFolder != null && !resume))
+                sb.Append(" --vine-shrink-rate " + cfg.VineShrinkRate.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
             if (sourceFolder == null && !String.IsNullOrWhiteSpace(cfg.SavedSnakePath))
                 sb.Append(" --saved-snake \"" + cfg.SavedSnakePath + "\"");
             string background = sourceFolder == null ? cfg.BackgroundPath : replacementBackground;
@@ -150,11 +181,11 @@ namespace Znake.ControlPanel
 
         private void Build()
         {
-            cmbZoom.Items.AddRange(new object[] { 8, 13, 21, 34 });
-            cmbZoom.SelectedIndex = 0;
+            cmbZoom.Items.AddRange(new object[] { 5, 8, 13, 21, 34, 55 });
+            cmbZoom.SelectedIndex = 1;
             cmbSpawn.Items.AddRange(new object[] { "edge", "random" });
             cmbSpawn.SelectedIndex = 0;
-            nudSnapshot.Value = 1;
+            nudSnapshot.Value = 5;
 
             var main = new TableLayoutPanel
             {
@@ -190,32 +221,36 @@ namespace Znake.ControlPanel
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
 
+            layout.Dock = DockStyle.Top; layout.AutoSize = true; layout.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            layout.ColumnCount = 4; layout.ColumnStyles.Clear();
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             int row = 0;
-            AddRow(layout, row++, "Background:", BuildInlineRow(txtBackground, btnBrowseBg, lblDims));
-            AddRow(layout, row++, "Zoom (px/cell):", cmbZoom);
-            AddRow(layout, row++, "Cast:", nudCast);
-            AddRow(layout, row++, "Seed:", BuildInlineRow(nudSeed, btnRandomSeed));
-            AddRow(layout, row++, "Saved snake:", BuildInlineRow(txtSavedSnake, btnBrowseSnake));
-            AddRow(layout, row++, "Duration (s):", nudDuration);
-            AddRow(layout, row++, "Snapshot (s):", nudSnapshot);
-            AddRow(layout, row++, "Pace (0=max):", nudPace);
+            PanelLayout.Full(layout,row++,"Background:","paths",PanelLayout.PathRow(txtBackground,btnBrowseBg));
+            PanelLayout.Full(layout,row++,"Dimensions:","system",lblDims);
+            PanelLayout.Pair(layout,row,0,"Zoom (px/cell):","system",cmbZoom,false);
+            PanelLayout.Pair(layout,row++,2,"Cast:","population",nudCast,false);
+            nudSeed.Width=110;
+            PanelLayout.Pair(layout,row,0,"Seed:","population",BuildInlineRow(nudSeed,btnRandomSeed),false);
+            PanelLayout.Pair(layout,row++,2,"Duration (s; 0=extinction):","timing",nudDuration,false);
+            PanelLayout.Pair(layout,row,0,"Preview refresh (ticks):","timing",nudSnapshot,false);
+            PanelLayout.Pair(layout,row++,2,"Pace (0=max):","timing",nudPace,false);
+            PanelLayout.Full(layout,row++,"Saved snake:","paths",PanelLayout.PathRow(txtSavedSnake,btnBrowseSnake));
             cmbDevice.Items.AddRange(new object[] { "CPU", Znake.Headless.SimulationProbe.DefaultAdapter + " (probe only)" });
-            AddRow(layout, row++, "Simulation device", cmbDevice);
-            AddRow(layout, row++, "Spawn:", cmbSpawn);
-            AddRow(layout, row++, "Steering:", BuildInlineRow(chkBrowserBerryAi, chkWrapEdges, chkPreferBerryColors));
-            AddRow(layout, row++, "Gameplay:", BuildInlineRow(chkLifelongBond, chkFallingDamage, chkFlashFallLanding));
-            AddRow(layout, row++, "Vine shrink rate:", nudVineShrinkRate);
-            AddRow(layout, row++, "Output root:", BuildInlineRow(txtOutputRoot, btnBrowseOut));
-
-            var previewLabel = new Label { Text = "CLI preview:", AutoSize = true };
-            layout.Controls.Add(previewLabel, 0, row);
-            layout.Controls.Add(txtCliPreview, 1, row);
-            row++;
-
-            var dryRow = BuildInlineRow(btnDryRun, lblDryResult);
-            layout.Controls.Add(new Label(), 0, row);
-            layout.Controls.Add(dryRow, 1, row);
-            layout.Controls.Add(txtGpuReport, 1, row + 1);
+            PanelLayout.Full(layout,row++,"Simulation device:","system",cmbDevice);
+            PanelLayout.Pair(layout,row,0,"Spawn:","population",cmbSpawn,false);
+            PanelLayout.Pair(layout,row++,2,"Vine shrink rate:","ecology",txtVineShrinkRate,false);
+            PanelLayout.Full(layout,row++,"Ecology:","ecology",BuildInlineRow(chkVineRegeneration,chkIgnoreFullMoon));
+            PanelLayout.Full(layout,row++,"Steering:","gameplay",BuildInlineRow(chkBrowserBerryAi,chkWrapEdges,chkPreferBerryColors));
+            PanelLayout.Full(layout,row++,"Gameplay:","gameplay",BuildInlineRow(chkLifelongBond,chkFallingDamage,chkFlashFallLanding));
+            PanelLayout.Full(layout,row++,"Output root:","paths",PanelLayout.PathRow(txtOutputRoot,btnBrowseOut));
+            PanelLayout.Wrap(txtCliPreview);
+            PanelLayout.Full(layout,row++,"CLI preview:","system",txtCliPreview);
+            PanelLayout.Full(layout,row++,"","system",BuildInlineRow(btnDryRun,btnCopyCommand,lblDryResult));
+            PanelLayout.Full(layout,row++,"","system",txtGpuReport);
+            panel.AutoScroll=true;
 
             panel.Controls.Add(layout);
             return panel;
@@ -283,6 +318,7 @@ namespace Znake.ControlPanel
             btnBrowseOut.Click   += OnBrowseOutputRoot;
             btnRandomSeed.Click  += OnRandomSeed;
             btnDryRun.Click      += OnDryRun;
+            btnCopyCommand.Click += delegate { RefreshCliPreview(); if(!btnCopyCommand.Enabled)return; try { Clipboard.SetText(txtCliPreview.Text); lblDryResult.Text = "Command copied."; } catch (Exception ex) { lblDryResult.Text = ex.Message; } };
             chkBrowserBerryAi.CheckedChanged += delegate(object sender, EventArgs args)
             {
                 UpdateBerryOptions();
@@ -293,7 +329,9 @@ namespace Znake.ControlPanel
             chkLifelongBond.CheckedChanged += OnFormValueChanged;
             chkFallingDamage.CheckedChanged += OnFormValueChanged;
             chkFlashFallLanding.CheckedChanged += OnFormValueChanged;
-            nudVineShrinkRate.ValueChanged += OnFormValueChanged;
+            txtVineShrinkRate.TextChanged += OnFormValueChanged;
+            chkVineRegeneration.CheckedChanged += OnFormValueChanged;
+            chkIgnoreFullMoon.CheckedChanged += OnFormValueChanged;
             cmbDevice.SelectedIndexChanged += OnFormValueChanged;
 
             txtBackground.TextChanged   += OnFormValueChanged;
@@ -365,7 +403,7 @@ namespace Znake.ControlPanel
             bool probeGpu = settings.Setup.SimulationDevice == "gpu";
             string args = BuildDiagnosticArgs(settings.Setup);
             lblDryResult.Text = probeGpu ? "Probing GPU…" : "Running…";
-            lblDryResult.ForeColor = Color.Gray;
+            lblDryResult.ForeColor = currentPalette == null ? Color.Gray : currentPalette.Muted;
             btnDryRun.Enabled = false;
             txtGpuReport.Hide();
 
@@ -499,7 +537,7 @@ namespace Znake.ControlPanel
                 nudSeed.Value       = cfg.Seed;
                 txtSavedSnake.Text  = cfg.SavedSnakePath ?? "";
                 nudDuration.Value   = (decimal)cfg.DurationSeconds;
-                nudSnapshot.Value   = (decimal)cfg.SnapshotSeconds;
+                nudSnapshot.Value   = cfg.PreviewRefreshTicks;
                 nudPace.Value       = (decimal)cfg.Pace;
                 cmbDevice.SelectedIndex = cfg.SimulationDevice == "gpu" ? 1 : 0;
                 SelectSpawn(cfg.SpawnMode);
@@ -509,7 +547,9 @@ namespace Znake.ControlPanel
                 chkLifelongBond.Checked = cfg.BrowserBerryRules != null && cfg.BrowserBerryRules.LifelongBond;
                 chkFallingDamage.Checked = cfg.FallingDamage;
                 chkFlashFallLanding.Checked = cfg.FlashFallLanding;
-                nudVineShrinkRate.Value = (decimal)cfg.VineShrinkRate;
+                txtVineShrinkRate.Text = cfg.VineShrinkRate.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                chkVineRegeneration.Checked = cfg.VineRegeneration;
+                chkIgnoreFullMoon.Checked = cfg.IgnoreFullMoonIncubation;
                 UpdateBerryOptions();
                 txtOutputRoot.Text  = cfg.OutputRoot ?? "";
                 RefreshPresetList(null);
@@ -533,7 +573,7 @@ namespace Znake.ControlPanel
             cfg.Seed            = (uint)nudSeed.Value;
             cfg.SavedSnakePath  = txtSavedSnake.Text.Trim();
             cfg.DurationSeconds = (double)nudDuration.Value;
-            cfg.SnapshotSeconds = (double)nudSnapshot.Value;
+            cfg.PreviewRefreshTicks = (int)nudSnapshot.Value;
             cfg.Pace            = (double)nudPace.Value;
             cfg.SimulationDevice = cmbDevice.SelectedIndex == 1 ? "gpu" : "cpu";
             cfg.SpawnMode       = cmbSpawn.SelectedItem != null ? cmbSpawn.SelectedItem.ToString() : "edge";
@@ -545,7 +585,14 @@ namespace Znake.ControlPanel
             } : null;
             cfg.FallingDamage = chkFallingDamage.Checked;
             cfg.FlashFallLanding = chkFlashFallLanding.Checked;
-            cfg.VineShrinkRate = (double)nudVineShrinkRate.Value;
+            double vineShrinkRate;
+            if (Double.TryParse(txtVineShrinkRate.Text.Trim(),
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out vineShrinkRate) &&
+                !Double.IsNaN(vineShrinkRate) && !Double.IsInfinity(vineShrinkRate) && vineShrinkRate >= 0)
+                cfg.VineShrinkRate = vineShrinkRate;
+            cfg.VineRegeneration = chkVineRegeneration.Checked;
+            cfg.IgnoreFullMoonIncubation = chkIgnoreFullMoon.Checked;
             cfg.OutputRoot      = txtOutputRoot.Text.Trim();
         }
 
@@ -559,12 +606,33 @@ namespace Znake.ControlPanel
         private void RefreshCliPreview()
         {
             bool probeGpu = settings.Setup.SimulationDevice == "gpu";
-            string args = probeGpu ? BuildDiagnosticArgs(settings.Setup) : BuildRunnerArgs("<output>", "<stop-file>");
-            txtCliPreview.Text = "ZnakeHeadless.exe " + args;
+            try
+            {
+                string folder = PlannedOutput(settings.Setup);
+                string args = probeGpu ? BuildDiagnosticArgs(settings.Setup) : BuildRunnerArgs(folder, PlannedStop(folder));
+                txtCliPreview.Text = PowerShellCommand(settings.ResolveRunnerExe(), args);
+                btnCopyCommand.Enabled = true;
+            }
+            catch (Exception ex) { txtCliPreview.Text = "Invalid output path: " + ex.Message; btnCopyCommand.Enabled = false; }
+            ColorCommand();
+            PanelLayout.FitText(txtCliPreview);
             btnDryRun.Text = probeGpu ? "Probe GPU" : "Dry Run";
             lblDryResult.Text = probeGpu ? CpuRunInstruction : "";
-            lblDryResult.ForeColor = Color.Gray;
+            lblDryResult.ForeColor = currentPalette == null ? Color.Gray : currentPalette.Muted;
             txtGpuReport.Hide();
+        }
+
+        private void ColorCommand()
+        {
+            if (currentPalette == null) return;
+            txtCliPreview.SelectAll(); txtCliPreview.SelectionColor = currentPalette.Ink;
+            var matches = System.Text.RegularExpressions.Regex.Matches(txtCliPreview.Text, @"'(--[a-z-]+)'(?: '(?!-)[^']*')?");
+            foreach (System.Text.RegularExpressions.Match m in matches)
+            {
+                txtCliPreview.Select(m.Index, m.Length);
+                txtCliPreview.SelectionColor = PanelLayout.ParameterColor(currentPalette, PanelLayout.FlagGroup(m.Groups[1].Value));
+            }
+            txtCliPreview.Select(0,0);
         }
 
         private void RefreshDimensions(string path)
@@ -585,7 +653,7 @@ namespace Znake.ControlPanel
             for (int i = 0; i < cmbZoom.Items.Count; i++)
                 if (cmbZoom.Items[i] is int && (int)cmbZoom.Items[i] == square)
                 { cmbZoom.SelectedIndex = i; return; }
-            cmbZoom.SelectedIndex = 0;
+            cmbZoom.SelectedIndex = 1;
         }
 
         private void SelectSpawn(string mode)

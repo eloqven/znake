@@ -1,0 +1,9 @@
+# Znake — Round 3 focused re-verification (GPT-5.6)
+
+Your independent review found a real blocker in the fractional-tail candidate despite 951 passing checks. Continue your existing verifier workspace; do not repeat the entire audit. GPT-6.2 owns the arithmetic repair under docs/parity/2026-12-01-fractional-tail-arithmetic-handoff.md.
+
+Start by preserving your exact failed probes and designing checkpoint-interrupted cases, explicit 1e-20 growth and near-integer values on both sides, long repeated sequences, and collision/occupancy checks. Review the proposed numerical contract: avoid a blanket epsilon that silently erases legitimate tiny growth, and verify any persisted residual/accumulator, migration and deterministic continuation. Distinguish decimal-intended and binary computed inputs as specified by the implementation; flag genuine ambiguities rather than assuming exact binary and decimal arithmetic are interchangeable.
+
+Once GPT-6.2 supplies the repaired candidate, freeze that exact source and independently run your existing edge and behavior probes, the new interrupted-sequence tests, full suite, normal/Browser Berry same-build resume, decoded tick/frame mapping, and GPU rejection. Check ordinary growth, shrink, movement and split conservation where the arithmetic changed. You may fix your own harness and add tests freely; if you find a defect, provide an exact minimal reproducer and a constructive repair suggestion without editing the implementation agent's files.
+
+Save docs/parity/2026-12-01-fractional-tail-arithmetic-verification.md with exact candidate identity, results and a clear integration recommendation. Report promptly if all release blockers are cleared; do not require performance certification or unrelated GPU development before a CPU release. The coordinator will integrate/install with rollback backups and run the corrected evolutionary experiment. Keep historical evidence and live saves intact.

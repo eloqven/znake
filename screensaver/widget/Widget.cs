@@ -123,8 +123,7 @@ namespace Znake
             menu.Opening += delegate { RefreshBirthMenu(); RefreshShowMenu(); RefreshRoster(); };
             menu.Items.Add("Quit Znake", null, delegate
             {
-                if (overlay != null) overlay.Close();
-                Application.ExitThread();
+                if (TryCloseOverlay()) Application.ExitThread();
             });
             trayIcon = SnakeHeadIcon();
             tray = new NotifyIcon { Icon = trayIcon, Text = "Znake Widget", ContextMenuStrip = menu };
@@ -317,7 +316,8 @@ namespace Znake
         private void RefreshShowMenu()
         {
             bool saved = File.Exists(Path.Combine(ShowProfile, "world.json")) ||
-                File.Exists(Path.Combine(ShowProfile, "world.previous.json"));
+                File.Exists(Path.Combine(ShowProfile, "world.previous.json")) ||
+                File.Exists(Path.Combine(ShowProfile, StateStore.RecoveryFileName));
             bool showOpen = overlay != null && showingShow;
             resumeShow.Enabled = saved && !showOpen;
             startShow.Enabled = !showOpen;
@@ -325,9 +325,15 @@ namespace Znake
             birth.Enabled = clearArena.Enabled = !showingShow;
         }
 
+        private bool TryCloseOverlay()
+        {
+            if (overlay != null) overlay.CloseFor(CloseReason.UserClosing);
+            return overlay == null;
+        }
+
         private void StartShow()
         {
-            if (overlay != null) overlay.Close();
+            if (!TryCloseOverlay()) return;
             try
             {
                 ShowOverlay(true, true);
@@ -340,7 +346,7 @@ namespace Znake
 
         private void ResumeShow()
         {
-            if (overlay != null) overlay.Close();
+            if (!TryCloseOverlay()) return;
             try { ShowOverlay(true, false); }
             catch (IOException error) { ShowError(error.Message); }
             catch (InvalidDataException error) { ShowError(error.Message); }
@@ -350,8 +356,7 @@ namespace Znake
 
         private void ReturnToArena()
         {
-            if (!showingShow) return;
-            if (overlay != null) overlay.Close();
+            if (!showingShow || !TryCloseOverlay()) return;
             try { ShowOverlay(false, false); }
             catch (IOException error) { ShowError(error.Message); }
             catch (InvalidDataException error) { ShowError(error.Message); }
@@ -552,7 +557,7 @@ namespace Znake
         {
             if (overlay != null)
             {
-                overlay.Close();
+                TryCloseOverlay();
                 return;
             }
 
@@ -640,11 +645,11 @@ namespace Znake
                         world.StartShow(World.OpeningCast);
                         world.WidgetSquare = square;
                         world.WidgetFullScreen = true;
-                        store.Save(world, DateTime.UtcNow);
+                        store.SaveNewOverlayWorld(world, DateTime.UtcNow);
                     }
                     else
                     {
-                        world = store.Load(DateTime.UtcNow);
+                        world = store.LoadOverlay(DateTime.UtcNow);
                         if (world == null || !world.ShowActive)
                         {
                             store.Dispose();
@@ -660,7 +665,7 @@ namespace Znake
                 }
                 else
                 {
-                    world = store.Load(DateTime.UtcNow);
+                    world = store.LoadOverlay(DateTime.UtcNow);
                     int square = world == null || world.WidgetSquare < WidgetViewport.SmallestSquare ||
                         world.WidgetSquare > WidgetViewport.LargestSquare ? WidgetViewport.DefaultSquare : world.WidgetSquare;
                     Point? anchor = world != null && world.WidgetAnchor.HasValue
@@ -676,6 +681,8 @@ namespace Znake
                 throw;
             }
 
+            window.FinalSaveFailed += message =>
+                ShowError("World save failed. The arena is paused. Try closing it again. " + message);
             window.Disposed += delegate
             {
                 overlay = null;
@@ -709,7 +716,7 @@ namespace Znake
 
         public void Dispose()
         {
-            if (overlay != null) overlay.Close();
+            if (overlay != null) overlay.Dispose();
             ReleaseManualKeys();
             hotkeyHeld.Dispose();
             agentPoll.Dispose();

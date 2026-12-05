@@ -1,5 +1,6 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -75,6 +76,96 @@ namespace Znake.Headless
         [DataMember(Name = "world")] public World World { get; set; }
     }
 
+    internal static class RunDirectory
+    {
+        // Resolve short names on existing components and reject reparse points, including
+        // ancestors of a directory that has not been created yet.
+        internal static string Normalize(string path)
+        {
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            string trimmed = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string current = trimmed.Length < root.Length ? root : trimmed;
+            var missing = new Stack<string>();
+            while (true)
+            {
+                try
+                {
+                    RequirePlainDirectory(current);
+                    break;
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                string parent = Path.GetDirectoryName(current);
+                if (parent == null) throw new DirectoryNotFoundException("Cannot resolve run directory " + full);
+                missing.Push(Path.GetFileName(current));
+                current = parent;
+            }
+            for (string parent = Path.GetDirectoryName(current); parent != null; parent = Path.GetDirectoryName(parent))
+                RequirePlainDirectory(parent);
+
+            var longPath = new StringBuilder(32768);
+            uint length = GetLongPathName(current, longPath, (uint)longPath.Capacity);
+            if (length == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (length >= longPath.Capacity) throw new PathTooLongException(current);
+            current = longPath.ToString();
+            while (missing.Count > 0) current = Path.Combine(current, missing.Pop());
+            return current;
+        }
+
+        private static void RequirePlainDirectory(string path)
+        {
+            FileAttributes attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("A run directory cannot use a link or junction: " + path);
+            if ((attributes & FileAttributes.Directory) == 0)
+                throw new InvalidDataException("A run directory cannot be a file: " + path);
+        }
+
+        internal static string ReserveDefault(string parent, string prefix)
+        {
+            string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            while (true)
+            {
+                string folder = Path.Combine(parent, prefix + "-" + stamp + "-" + Guid.NewGuid().ToString("N"));
+                if (CreateDirectory(folder, IntPtr.Zero)) return folder;
+                int error = Marshal.GetLastWin32Error();
+                if (error != 183 && error != 80) throw new Win32Exception(error, "Cannot reserve " + folder);
+            }
+        }
+
+        internal static void RequireUnclaimed(string folder, string background, string stopFile)
+        {
+            if (!Directory.Exists(folder)) return;
+            string panelStop = Path.Combine(folder, "stop.signal");
+            string panelPace = panelStop + ".pace";
+            bool panelControls = panelStop.Equals(stopFile, StringComparison.OrdinalIgnoreCase);
+            foreach (string entry in Directory.EnumerateFileSystemEntries(folder))
+            {
+                string name = Path.GetFileName(entry);
+                FileAttributes attributes = File.GetAttributes(entry);
+                bool input = name.Equals("background.png", StringComparison.OrdinalIgnoreCase) &&
+                    entry.Equals(background, StringComparison.OrdinalIgnoreCase);
+                // The panel may send its first command while the runner is claiming the directory.
+                bool panelSignal = panelControls &&
+                    (entry.Equals(panelStop, StringComparison.OrdinalIgnoreCase) ||
+                        entry.Equals(panelPace, StringComparison.OrdinalIgnoreCase));
+                if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0 &&
+                    (input || panelSignal || name.Equals(StateStore.LockFileName, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                throw new InvalidDataException("The output folder is already occupied: " + folder +
+                    ". Select a new folder or explicitly resume the existing run.");
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreateDirectory(string path, IntPtr securityAttributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathName(string path, StringBuilder longPath, uint size);
+    }
+
     internal sealed class ContinuationSource
     {
         internal string Folder;
@@ -91,17 +182,25 @@ namespace Znake.Headless
 
         internal string ValidateOutputFolder(string proposed)
         {
-            string target = Path.GetFullPath(proposed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (target.Equals(Folder, StringComparison.OrdinalIgnoreCase) ||
-                target.StartsWith(Folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                Directory.Exists(target) || File.Exists(target))
-                throw new InvalidDataException("The continuation needs a new output folder outside the source run.");
+            string target = RunDirectory.Normalize(proposed);
+            RequireOutsideSource(target);
+            if (Directory.Exists(target) || File.Exists(target))
+                throw new InvalidDataException("The continuation needs a new output folder.");
             return target;
+        }
+
+        internal void RequireOutsideSource(string target)
+        {
+            string prefix = Folder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                Path.DirectorySeparatorChar;
+            if (target.Equals(Folder, StringComparison.OrdinalIgnoreCase) ||
+                target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The continuation needs an output folder outside the source run.");
         }
 
         internal static ContinuationSource Load(string folder, string replacement, DateTimeOffset? selectedAt = null)
         {
-            folder = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            folder = RunDirectory.Normalize(folder);
             using (StateStore store = StateStore.OpenCommitted(folder))
             {
                 var progress = JsonFiles.Read<ProgressRecord>(Path.Combine(folder, "progress.json"), false);
@@ -167,17 +266,22 @@ namespace Znake.Headless
             stopping = false;
             string background = null, folder = null, replayExe = null, savedSnakePath = null;
             string stopFile = null, spawn = "edge", sourceFolder = null;
-            double seconds = 7200, snapshot = 10, progress = 2, statusEvery = 300, hold = 0.2;
-            double pace = 0, fps = 12.5;
+            double seconds = 7200, snapshot = World.StepSeconds, progress = 2, statusEvery = 300, hold = 0.2;
+            double pace = 0, fps = 30;
+            string ticksPerFrame = "1", encoder = "cpu";
+            bool ticksPerFrameSet = false;
             int cast = 89, square = 24;
             uint seed = 20261127;
             bool replay = true, resume = false, validateOnly = false, untilExtinction = false;
             bool probeGpu = false;
             string gpuAdapter = null, simulationDevice = "cpu", verifyBoardFolder = null;
-            bool secondsSet = false, castSet = false, squareSet = false, spawnSet = false;
+            bool secondsSet = false, castSet = false, squareSet = false, spawnSet = false, snapshotSet = false;
             bool browserBerryAi = false, noWrap = false, preferBerryColors = false, lifelongBond = false;
             bool fallingDamage = false, flashFallLanding = false;
             double vineShrinkRate = 1.0;
+            bool vineShrinkRateSet = false;
+            bool vineRegeneration = false;
+            bool ignoreFullMoonIncubation = false;
 
             try
             {
@@ -191,12 +295,15 @@ namespace Znake.Headless
                         case "--cast": cast = ParseInt(Next(args, ref index)); castSet = true; break;
                         case "--square": square = ParseInt(Next(args, ref index)); squareSet = true; break;
                         case "--seed": seed = ParseUInt(Next(args, ref index)); break;
-                        case "--snapshot": snapshot = ParseDouble(Next(args, ref index)); break;
+                        case "--snapshot": snapshot = ParseDouble(Next(args, ref index)); snapshotSet = true; break;
+                        case "--per-tick": snapshot = World.StepSeconds; snapshotSet = true; break;
                         case "--progress": progress = ParseDouble(Next(args, ref index)); break;
                         case "--status": statusEvery = ParseDouble(Next(args, ref index)); break;
                         case "--pace": pace = ParseDouble(Next(args, ref index)); break;
                         case "--hold": hold = ParseDouble(Next(args, ref index)); break;
                         case "--fps": fps = ParseDouble(Next(args, ref index)); break;
+                        case "--ticks-per-frame": ticksPerFrame = FrameRatio.Parse(Next(args,ref index)).ToString(); ticksPerFrameSet = true; break;
+                        case "--encoder": encoder = Next(args,ref index).ToLowerInvariant(); break;
                         case "--replay-exe": replayExe = Next(args, ref index); break;
                         case "--saved-snake": savedSnakePath = Next(args, ref index); break;
                         case "--stop-file": stopFile = Next(args, ref index); break;
@@ -210,7 +317,9 @@ namespace Znake.Headless
                         case "--lifelong-bond": lifelongBond = true; break;
                         case "--falling-damage": fallingDamage = true; break;
                         case "--flash-fall-landing": flashFallLanding = true; break;
-                        case "--vine-shrink-rate": vineShrinkRate = ParseDouble(Next(args, ref index)); break;
+                        case "--vine-regeneration": vineRegeneration = true; break;
+                        case "--ignore-full-moon-incubation": ignoreFullMoonIncubation = true; break;
+                        case "--vine-shrink-rate": vineShrinkRate = ParseDouble(Next(args, ref index)); vineShrinkRateSet = true; break;
                         case "--validate-only": validateOnly = true; break;
                         case "--probe-gpu": probeGpu = true; break;
                         case "--gpu-adapter": gpuAdapter = Next(args, ref index); break;
@@ -229,11 +338,14 @@ namespace Znake.Headless
                 return 2;
             }
 
+            if (!new[] { "auto", "cpu", "libx264", "nvenc", "amf", "qsv" }.Contains(encoder))
+            { Console.Error.WriteLine("Unknown replay encoder: " + encoder); return 2; }
             if (simulationDevice != "cpu" && simulationDevice != "gpu")
             {
                 Console.Error.WriteLine("--simulation-device expects cpu or gpu.");
                 return 2;
             }
+            if (simulationDevice == "gpu") { Console.Error.WriteLine("GPU simulation is unavailable for fractional-tail semantics pending safety and parity validation."); return 1; }
             if (probeGpu && simulationDevice == "gpu")
             {
                 Console.Error.WriteLine("--probe-gpu is a diagnostic and cannot be combined with a GPU simulation request.");
@@ -283,7 +395,7 @@ namespace Znake.Headless
                 return 2;
             }
             if (seconds <= 0 || cast < 1 || square < 4 || snapshot <= 0 || progress <= 0 ||
-                statusEvery <= 0 || pace < 0 || hold <= 0 || fps <= 0)
+                statusEvery <= 0 || pace < 0 || Double.IsNaN(vineShrinkRate) || Double.IsInfinity(vineShrinkRate) || vineShrinkRate < 0 || hold <= 0 || !FrameRatio.PositiveFinite(fps) || !FrameRatio.PositiveFinite(snapshot))
             {
                 Console.Error.WriteLine("Numeric arguments must be positive (and --pace >= 0).");
                 return 2;
@@ -299,9 +411,22 @@ namespace Znake.Headless
                 return 2;
             }
 
-            folder = folder ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                sourceFolder != null ? "continued-" + Guid.NewGuid().ToString("N") :
-                    untilExtinction ? "show-extinction" : "show-89");
+            if (resume && folder == null)
+            {
+                Console.Error.WriteLine("--resume requires an explicit --folder.");
+                return 2;
+            }
+            string defaultParent = null;
+            try
+            {
+                if (folder == null) defaultParent = RunDirectory.Normalize(AppDomain.CurrentDomain.BaseDirectory);
+                else folder = RunDirectory.Normalize(folder);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Invalid run destination: " + error.Message);
+                return 1;
+            }
             replayExe = replayExe ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ShowReplay.exe");
 
             ContinuationSource continuation = null;
@@ -310,7 +435,7 @@ namespace Znake.Headless
                 try
                 {
                     continuation = ContinuationSource.Load(sourceFolder, background);
-                    folder = continuation.ValidateOutputFolder(folder);
+                    if (folder != null) folder = continuation.ValidateOutputFolder(folder);
                     background = continuation.Background;
                     square = continuation.World.WidgetSquare;
                     cast = continuation.World.ShowCastSize;
@@ -334,6 +459,10 @@ namespace Znake.Headless
                 }
                 priorProgress = JsonFiles.Read<ProgressRecord>(Path.Combine(folder, "progress.json"), false);
                 runInfo = ReadRunInfo(Path.Combine(folder, "run-info.txt"));
+                string priorSnapshot; double priorCadence;
+                if (!snapshotSet && runInfo != null && runInfo.TryGetValue("snapshotSeconds", out priorSnapshot) &&
+                    Double.TryParse(priorSnapshot, NumberStyles.Float, CultureInfo.InvariantCulture, out priorCadence) && FrameRatio.PositiveFinite(priorCadence))
+                    snapshot = priorCadence;
                 string mode;
                 untilExtinction |= (priorProgress != null && priorProgress.UntilExtinction) ||
                     (runInfo != null && runInfo.TryGetValue("untilExtinction", out mode) && mode == "true");
@@ -368,7 +497,21 @@ namespace Znake.Headless
                 savedSnakePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Znake", "Widget", "world.json");
 
-            background = background ?? Path.Combine(folder, "background.png");
+            if (ticksPerFrameSet && snapshot > World.StepSeconds)
+            { Console.Error.WriteLine("--ticks-per-frame requires per-tick recording; use --per-tick, not a sparse snapshot interval."); return 2; }
+            string defaultName = untilExtinction ? "show-extinction" : "show-89";
+            try
+            {
+                // Older default folders can still supply an input image. They never receive new output.
+                background = Path.GetFullPath(background ?? Path.Combine(
+                    folder ?? Path.Combine(defaultParent, defaultName), "background.png"));
+                if (!String.IsNullOrEmpty(stopFile)) stopFile = Path.GetFullPath(stopFile);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("Invalid background or stop-file path: " + error.Message);
+                return 1;
+            }
             if (!File.Exists(background))
             {
                 Console.Error.WriteLine("No background image at " + background);
@@ -408,31 +551,36 @@ namespace Znake.Headless
                 }
             }
 
-            if (validateOnly)
+            StateStore store;
+            try
             {
-                if (resume)
+                if (resume && !File.Exists(Path.Combine(folder, "world.json")))
+                    throw new InvalidDataException("No checkpoint found to resume in " + folder);
+                if (!resume && folder != null) RunDirectory.RequireUnclaimed(folder, background, stopFile);
+                if (continuation != null && folder == null) continuation.RequireOutsideSource(defaultParent);
+                if (validateOnly)
                 {
-                    try
-                    {
-                        using (StateStore checkStore = StateStore.Open(folder))
-                        {
-                            if (checkStore == null)
-                            {
-                                Console.Error.WriteLine("Checkpoint is locked by another process.");
-                                return 1;
-                            }
-                            checkStore.Load(DateTime.UtcNow, false, false);
-                        }
-                    }
-                    catch (Exception error)
-                    {
-                        Console.Error.WriteLine("Checkpoint validation failed: " + error.Message);
-                        return 1;
-                    }
+                    if (resume) StateStore.ValidateCommitted(folder, DateTime.UtcNow);
+                    else if (folder != null) StateStore.ProbeExistingLock(folder);
+                    Console.WriteLine("valid grid=" + gridWidth + "x" + gridHeight +
+                        " freeCells=" + freeCells + " cast=" + cast + " spawn=" + spawn);
+                    return 0;
                 }
-                Console.WriteLine("valid grid=" + gridWidth + "x" + gridHeight +
-                    " freeCells=" + freeCells + " cast=" + cast + " spawn=" + spawn);
-                return 0;
+
+                if (folder == null)
+                {
+                    string prefix = continuation != null ? "continued" :
+                        untilExtinction ? "show-extinction" : "show";
+                    folder = RunDirectory.ReserveDefault(defaultParent, prefix);
+                }
+                store = StateStore.Open(folder);
+                if (store == null)
+                    throw new IOException("Another process holds the lock for " + folder);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.Message);
+                return 1;
             }
 
             long totalSteps = untilExtinction ? 0 : Math.Max(1L, (long)Math.Round(seconds / World.StepSeconds));
@@ -469,24 +617,13 @@ namespace Znake.Headless
             double gameSeconds = 0, rate = 0;
             var clock = new Stopwatch();
 
-            try
+            bool checkpointCommitted = false;
+            using (store)
             {
-                using (StateStore store = StateStore.Open(folder))
+                try
                 {
-                    if (store == null)
-                    {
-                        Console.Error.WriteLine("Another process holds the lock for " + folder);
-                        return 1;
-                    }
-
-                    if (!resume)
-                    {
-                        if (continuation != null && (File.Exists(Path.Combine(folder, "world.json")) ||
-                            File.Exists(logPath) || File.Exists(Path.Combine(folder, "progress.json"))))
-                            throw new InvalidDataException("The continuation output folder already contains a run.");
-                        ShowLog.Clear(folder);
-                        if (File.Exists(seriesPath)) File.Delete(seriesPath);
-                    }
+                    if (!resume) RunDirectory.RequireUnclaimed(folder, background, stopFile);
+                    Console.WriteLine("run folder " + folder);
 
                     using (var source = new Bitmap(background))
                     {
@@ -495,6 +632,7 @@ namespace Znake.Headless
                         if (resume)
                         {
                             world = store.Load(DateTime.UtcNow, false, false);
+                            if (store.LoadedLegacyRules) throw new InvalidDataException("Old-rule recordings are historical. Use --continue-from with a new output folder to migrate fractional length.");
                             if (world == null)
                             {
                                 Console.Error.WriteLine("No checkpoint found to resume in " + folder);
@@ -564,7 +702,8 @@ namespace Znake.Headless
                             } : null;
                             world.FallingDamage = fallingDamage;
                             world.FlashFallLanding = flashFallLanding;
-                            Ecology.VineShrinkRate = vineShrinkRate;
+                            world.VineRegeneration = vineRegeneration;
+                            world.IgnoreFullMoonIncubation = ignoreFullMoonIncubation;
 
                             Console.WriteLine("background " + background + " " + source.Width + "x" + source.Height);
                             Console.WriteLine("grid " + grid.Width + "x" + grid.Height + " square " + square +
@@ -575,11 +714,21 @@ namespace Znake.Headless
                             Console.WriteLine("game clock " + gameClockStart.ToString("o", CultureInfo.InvariantCulture) +
                                 (untilExtinction ? " until extinction" : " duration " + Format(seconds) + " steps " + totalSteps) +
                                 " pace " + (pace > 0 ? pace.ToString("0.###", CultureInfo.InvariantCulture) + "x" : "unlimited"));
+                        }
+
+                        // Explicit CLI input wins. Otherwise Resume/Continue inherit the persisted
+                        // effective rate; legacy checkpoints without the field keep the historical 1.0 default.
+                        if ((resume || continuation != null) && !vineShrinkRateSet)
+                            vineShrinkRate = world.VineShrinkRate ?? 1.0;
+                        world.VineShrinkRate = vineShrinkRate;
+
+                        if (!resume)
+                        {
                             WriteRunInfo(folder, background, seconds, totalSteps, gameClockStart, cast,
                                 seed, square, grid.Width, grid.Height, snapshot, progress, statusEvery, pace,
                                 spawn, savedSnakePath, world);
                             WriteScripts(folder, replayExe, mp4, background, seconds, cast, square, seed, snapshot, progress,
-                                statusEvery, pace, spawn, hold, fps, savedSnakePath, world);
+                                statusEvery, pace, spawn, hold, fps, savedSnakePath, world, ticksPerFrame, encoder);
                         }
 
                         initial = new HashSet<long>(world.ShowFounders ??
@@ -598,6 +747,7 @@ namespace Znake.Headless
 
                             state = world.IsExtinct ? "extinct" : "running";
                             SaveCheckpoint(store, world, log);
+                            checkpointCommitted = true;
                             WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds, 0, seconds,
                                 totalSteps, steps, pace, rate, square, spawn, world, initial, savedSnakeId,
                                 seed, background, logPath, mp4, replayScript, stopFile);
@@ -605,6 +755,9 @@ namespace Znake.Headless
                             WriteStatus(folder, state, 0, gameSeconds, seconds, world, cast, CountOriginal(world, initial), rate);
                             clock.Start();
                             long startingSteps = steps;
+                            double paceOrigin = 0;
+                            string controlFile = String.IsNullOrEmpty(stopFile) ? null : stopFile + ".pace";
+                            bool paused = false;
                             double nextProgress = 0, nextStatus = 0;
 
                             GpuSimulation.Device gpuDevice = null;
@@ -664,13 +817,39 @@ namespace Znake.Headless
                                     break;
                                 }
 
-                                if (pace > 0 && !WaitForStep(clock, (steps - startingSteps + 1) * World.StepSeconds / pace, stopFile))
+                                string control = ReadPaceControl(controlFile);
+                                if (control == "pause")
                                 {
-                                    stopping = true;
-                                    break;
+                                    if (!paused)
+                                    {
+                                        paused = true;
+                                        SaveCheckpoint(store, world, log);
+                                        WriteProgress(folder, "paused", startedUtc, gameClockStart, gameSeconds, clock.Elapsed.TotalSeconds,
+                                            seconds, totalSteps, steps, pace, rate, square, spawn, world, initial,
+                                            savedSnakeId, seed, background, logPath, mp4, replayScript, stopFile);
+                                    }
+                                    Thread.Sleep(40);
+                                    continue;
+                                }
+                                double requested;
+                                if (Double.TryParse(control, NumberStyles.Float, CultureInfo.InvariantCulture, out requested) &&
+                                    requested >= 0 && requested <= 1000 && (paused || requested != pace))
+                                {
+                                    pace = requested; paused = false;
+                                    startingSteps = steps; paceOrigin = clock.Elapsed.TotalSeconds;
+                                    WriteProgress(folder, "running", startedUtc, gameClockStart, gameSeconds, paceOrigin,
+                                        seconds, totalSteps, steps, pace, rate, square, spawn, world, initial,
+                                        savedSnakeId, seed, background, logPath, mp4, replayScript, stopFile);
+                                }
+                                if (paused) { Thread.Sleep(40); continue; }
+                                if (pace > 0)
+                                {
+                                    double target = paceOrigin + (steps - startingSteps + 1) * World.StepSeconds / pace;
+                                    double remaining = target - clock.Elapsed.TotalSeconds;
+                                    if (remaining > 0) { Thread.Sleep((int)Math.Min(40, Math.Ceiling(remaining * 1000))); continue; }
                                 }
 
-                                int chunk = pace > 0 ? 1 : 64;
+                                int chunk = pace > 0 || controlFile != null ? 1 : 64;
                                 for (int index = 0; index < chunk && (untilExtinction || steps < totalSteps); index++)
                                 {
                                     steps++;
@@ -684,7 +863,7 @@ namespace Znake.Headless
                                     // LayerOrder / SegmentOpacities / RecentPath must be snapshotted too because
                                     // CPU Advance mutates them in lockstep with Body; restoring only Body leaves
                                     // LayerOrder.Count != Body.Count and crashes HeadLayer / DropTail.
-                                    var preStepSnakes = world.Snakes.Select(s => new
+                                    var preStepSnakes = gpuDevice == null ? null : world.Snakes.Select(s => new
                                     {
                                         s.Id,
                                         Body = new List<Cell>(s.Body),
@@ -755,8 +934,10 @@ namespace Znake.Headless
                                         gpuDevice.RunTurn(shaderFolder, snakeBuf, cellBuf, fieldRawBuf,
                                             fieldPrevBuf, fruitBuf, snakeOutBuf, cellOutBuf, fruitOutBuf,
                                             (uint)(world.Width * world.Height), (uint)world.Snakes.Count,
+                                            (uint)world.Vines.Count,
                                             (uint)world.Width, (uint)world.Height,
-                                            lastNight, world.RandomState, (uint)world.Fruits.Count,
+                                            lastNight, world.VineShrinkRate ?? 1.0,
+                                            world.RandomState, (uint)world.Fruits.Count,
                                             browserBerryAi ? 1u : 0u, preferBerryColors ? 1u : 0u,
                                             (uint)((world.Snakes.Count + 63) / 64), 1, 1,
                                             out computeMs, out readbackMs);
@@ -836,9 +1017,9 @@ namespace Znake.Headless
                             Console.WriteLine("rendering replay to " + mp4);
                             var info = new ProcessStartInfo(replayExe,
                                 "--log " + Quote(logPath) + " --out " + Quote(mp4) +
-                                " --hold " + hold.ToString("0.###", CultureInfo.InvariantCulture) +
-                                " --fps " + fps.ToString("0.###", CultureInfo.InvariantCulture) +
-                                (untilExtinction ? " --game-time" : ""))
+                                (snapshot <= World.StepSeconds || untilExtinction ? " --ticks-per-frame " + ticksPerFrame :
+                                    " --legacy-speed 1 --hold " + hold.ToString("R", CultureInfo.InvariantCulture)) +
+                                " --fps " + fps.ToString("R", CultureInfo.InvariantCulture) + " --encoder " + encoder)
                             {
                                 UseShellExecute = false,
                                 CreateNoWindow = true
@@ -860,28 +1041,28 @@ namespace Znake.Headless
                         }
                     }
                 }
-            }
-            catch (Exception error)
-            {
-                state = "error";
-                Console.Error.WriteLine(error);
-                if (world != null && initial != null)
+                catch (Exception error)
                 {
-                    try
+                    state = "error";
+                    Console.Error.WriteLine(error);
+                    if (checkpointCommitted)
                     {
-                        WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds,
-                            clock.Elapsed.TotalSeconds, seconds, totalSteps, steps, pace, rate,
-                            square, spawn, world, initial, savedSnakeId, seed, background,
-                            logPath, mp4, replayScript, stopFile);
+                        try
+                        {
+                            WriteProgress(folder, state, startedUtc, gameClockStart, gameSeconds,
+                                clock.Elapsed.TotalSeconds, seconds, totalSteps, steps, pace, rate,
+                                square, spawn, world, initial, savedSnakeId, seed, background,
+                                logPath, mp4, replayScript, stopFile);
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
                     }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
+                    return 1;
                 }
-                return 1;
-            }
-            finally
-            {
-                Console.CancelKeyPress -= cancelHandler;
+                finally
+                {
+                    Console.CancelKeyPress -= cancelHandler;
+                }
             }
             return 0;
         }
@@ -890,6 +1071,14 @@ namespace Znake.Headless
         {
             world.ShowLogOffset = log.CheckpointOffset();
             store.Save(world, DateTime.UtcNow);
+        }
+
+        private static string ReadPaceControl(string path)
+        {
+            if (String.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            try { return File.ReadAllText(path).Trim(); }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
         }
 
         private static bool WaitForStep(Stopwatch clock, double targetSeconds, string stopFile)
@@ -1120,6 +1309,9 @@ namespace Znake.Headless
                 "lifelongBond=" + (browserOptions != null && browserOptions.LifelongBond ? "true" : "false"),
                 "fallingDamage=" + (world.FallingDamage ? "true" : "false"),
                 "flashFallLanding=" + (world.FlashFallLanding ? "true" : "false"),
+                "vineRegeneration=" + (world.VineRegeneration ? "true" : "false"),
+                "ignoreFullMoonIncubation=" + (world.IgnoreFullMoonIncubation ? "true" : "false"),
+                "vineShrinkRate=" + (world.VineShrinkRate ?? 1.0).ToString("R", CultureInfo.InvariantCulture),
                 "sourceFolder=" + world.SourceRunFolder,
                 "sourceTick=" + world.SourceRunTick,
                 "grid=" + width.ToString(CultureInfo.InvariantCulture) + "x" +
@@ -1138,7 +1330,7 @@ namespace Znake.Headless
 
         private static void WriteScripts(string folder, string replayExe, string mp4, string background, double seconds,
             int cast, int square, uint seed, double snapshot, double progress, double statusEvery,
-            double pace, string spawn, double hold, double fps, string savedSnakePath, World world)
+            double pace, string spawn, double hold, double fps, string savedSnakePath, World world, string ticksPerFrame, string encoder)
         {
             bool untilExtinction = world.ShowUntilExtinction;
             bool resume = untilExtinction || world.SourceRunFolder != null;
@@ -1147,9 +1339,9 @@ namespace Znake.Headless
                 "$here = Split-Path -Parent $MyInvocation.MyCommand.Path" + Environment.NewLine +
                 "& " + QuoteSingle(replayExe) + " --log (Join-Path $here 'show.log.jsonl') " +
                 "--out (Join-Path $here '" + Path.GetFileName(mp4) + "') " +
-                (untilExtinction ? "--game-time " : "--frames (Join-Path $here 'replay-frames') ") +
-                "--hold " + hold.ToString("0.###", CultureInfo.InvariantCulture) +
-                " --fps " + fps.ToString("0.###", CultureInfo.InvariantCulture) + Environment.NewLine +
+                (snapshot <= World.StepSeconds || untilExtinction ? "--ticks-per-frame " + ticksPerFrame :
+                    "--legacy-speed 1 --hold " + hold.ToString("R", CultureInfo.InvariantCulture)) +
+                " --fps " + fps.ToString("R", CultureInfo.InvariantCulture) + " --encoder " + encoder + Environment.NewLine +
                 "Write-Host ('Wrote ' + (Join-Path $here '" + Path.GetFileName(mp4) + "'))" +
                 Environment.NewLine;
             File.WriteAllText(Path.Combine(folder, "replay.ps1"), replay, new UTF8Encoding(false));
@@ -1158,8 +1350,7 @@ namespace Znake.Headless
                 "$ErrorActionPreference = 'Stop'" + Environment.NewLine +
                 "$here = Split-Path -Parent $MyInvocation.MyCommand.Path" + Environment.NewLine +
                 "& " + QuoteSingle(Path.GetFullPath(typeof(Program).Assembly.Location)) +
-                " --folder $here" +
-                (resume ? " --resume" + (untilExtinction ? " --until-extinction" : "") :
+                (resume ? " --folder $here --resume" + (untilExtinction ? " --until-extinction" : "") :
                     " --background " + QuoteSingle(Path.GetFullPath(background)) +
                     " --seconds " + seconds.ToString(CultureInfo.InvariantCulture)) +
                 " --cast " + cast.ToString(CultureInfo.InvariantCulture) +
@@ -1169,7 +1360,12 @@ namespace Znake.Headless
                 (world.BrowserBerryRules != null && !resume ? world.BrowserBerryRules.Arguments : "") +
                 (world.FallingDamage && !resume ? " --falling-damage" : "") +
                 (world.FlashFallLanding && !resume ? " --flash-fall-landing" : "") +
+                (world.VineRegeneration && !resume ? " --vine-regeneration" : "") +
+                (world.IgnoreFullMoonIncubation && !resume ? " --ignore-full-moon-incubation" : "") +
+                " --vine-shrink-rate " + (world.VineShrinkRate ?? 1.0).ToString("R", CultureInfo.InvariantCulture) +
                 " --snapshot " + snapshot.ToString(CultureInfo.InvariantCulture) +
+                " --fps " + fps.ToString("R",CultureInfo.InvariantCulture) + " --encoder " + encoder +
+                (snapshot <= World.StepSeconds || untilExtinction ? " --ticks-per-frame " + ticksPerFrame : "") +
                 " --progress " + progress.ToString(CultureInfo.InvariantCulture) +
                 " --status " + statusEvery.ToString(CultureInfo.InvariantCulture) +
                 " --pace " + pace.ToString(CultureInfo.InvariantCulture) +

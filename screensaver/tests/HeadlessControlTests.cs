@@ -18,12 +18,15 @@ namespace Znake.Tests
             RandomSpawnPlacesAllSnakesInsideArenaWithNoEntering();
             RandomSpawnRejectsCastLargerThanFreeCells();
             ValidateOnlyChecksCastWithoutCreatingFolder();
+            FreshRunPreservesAnOccupiedDestination();
+            ContinuationCannotUseAChildOfTheSourceVolumeRoot();
             StopFileEndsRunCleanlyAndResumeContinues();
             PacedRunAndResumeMatchGameTime();
             ResumeRejectsInvalidManualCheckpointEdit();
             ZeroResidentNoRespawnShowCheckpointsCleanly();
             ExtinctionStillHatchesAndIgnoresMoveTargets();
             ABoardWithOnlyAnEggIsStillAlive();
+            OrphanEggCanIgnoreMoon();
             ExtinctionRunResumesFromItsReplayOffset();
             BrowserBerryOptionsSurviveResume();
             ContinuationUsesTheCommittedWorld(false);
@@ -44,6 +47,60 @@ namespace Znake.Tests
                 "Board verification requires the hardware probe and an existing checkpoint");
         }
 
+        private static void FreshRunPreservesAnOccupiedDestination()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "Znake-no-overwrite-" + Guid.NewGuid().ToString("N"));
+            string folder = Path.Combine(root, "run");
+            Directory.CreateDirectory(root);
+            try
+            {
+                string background = Path.Combine(root, "input.png");
+                WriteSolidPng(background, 160, 120, Color.Black);
+                string[] launch = {
+                    "--folder", folder, "--background", background, "--cast", "1", "--square", "8",
+                    "--seconds", "0.16", "--saved-snake", Path.Combine(root, "none.json"), "--no-replay"
+                };
+                TestRunner.Check(Headless.Program.Run(launch) == 0, "A fresh show claims an unused folder");
+                var recorded = Directory.GetFiles(folder).ToDictionary(path => path, File.ReadAllBytes);
+                TestRunner.Check(Headless.Program.Run(launch.Concat(new[] { "--seed", "222" }).ToArray()) != 0 &&
+                    Directory.GetFiles(folder).Length == recorded.Count &&
+                    recorded.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)),
+                    "A second fresh show leaves the existing recording byte-identical");
+                TestRunner.Check(Headless.Program.Run(launch.Concat(new[] { "--validate-only" }).ToArray()) != 0 &&
+                    recorded.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)),
+                    "Preflight rejects an occupied run without changing it");
+
+                string copy = Path.Combine(root, "copied-run");
+                Directory.CreateDirectory(copy);
+                foreach (var item in recorded.Where(item => Path.GetFileName(item.Key) != "world.lock"))
+                    File.WriteAllBytes(Path.Combine(copy, Path.GetFileName(item.Key)), item.Value);
+                TestRunner.Check(Headless.Program.Run(new[] { "--folder", copy, "--resume", "--validate-only" }) == 0 &&
+                    !File.Exists(Path.Combine(copy, "world.lock")), "Validation accepts a copied checkpoint without claiming it");
+
+                string partial = Path.Combine(root, "partial");
+                Directory.CreateDirectory(partial);
+                string backup = Path.Combine(partial, "world.previous.json");
+                byte[] original = recorded[Path.Combine(folder, "world.previous.json")];
+                File.WriteAllBytes(backup, original);
+                launch[1] = partial;
+                TestRunner.Check(Headless.Program.Run(launch) != 0 &&
+                    File.ReadAllBytes(backup).SequenceEqual(original) && Directory.GetFiles(partial).Length == 1,
+                    "Even a backup-only run is occupied");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        private static void ContinuationCannotUseAChildOfTheSourceVolumeRoot()
+        {
+            string root = Path.GetPathRoot(Path.GetTempPath());
+            var source = new Headless.ContinuationSource { Folder = root };
+            string destination = Path.Combine(root, "Znake-unused-" + Guid.NewGuid().ToString("N"));
+            bool rejected = false;
+            try { source.ValidateOutputFolder(destination); }
+            catch (InvalidDataException error) { rejected = error.Message.Contains("outside the source run"); }
+            TestRunner.Check(rejected, "Continuation refuses a child even when the source ends in a root separator");
+        }
+
         private static void BrowserBerryOptionsSurviveResume()
         {
             string folder = Path.Combine(Path.GetTempPath(), "Znake-browser-ai-" + Guid.NewGuid().ToString("N"));
@@ -61,6 +118,8 @@ namespace Znake.Tests
                 });
                 TestRunner.Check(fresh == 0 && File.ReadAllText(Path.Combine(folder, "run.ps1")).Contains(
                     "--browser-berry-ai --no-wrap --prefer-berry-colors"), "Headless start records the selected AI options");
+                TestRunner.Check(!File.ReadAllText(Path.Combine(folder, "run.ps1")).Contains("--folder $here"),
+                    "A generated timed rerun reserves a fresh folder instead of trying to overwrite the recording");
                 int resumed = Znake.Headless.Program.Run(new[] { "--folder", folder, "--resume", "--seconds", "0.32", "--no-replay" });
                 var progress = JsonFiles.Read<Znake.Headless.ProgressRecord>(Path.Combine(folder, "progress.json"), false);
                 TestRunner.Check(resumed == 0 && progress.Steps == 4 && progress.BrowserBerryRules != null &&
@@ -223,6 +282,22 @@ namespace Znake.Tests
                 "Extinction mode continues past the move target and permits only the normal hatch");
         }
 
+        private static void OrphanEggCanIgnoreMoon()
+        {
+            var world = new World(8, 8, 44, null, 8) { IgnoreFullMoonIncubation = true };
+            world.StartShow(1, randomSpawn: true, untilExtinction: true);
+            Snake founder = world.Snakes.Single();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            world.Eggs = new Dictionary<long, Egg> { { founder.Id, new Egg
+            {
+                Parent = SpeciesTemplate.FromSnake(founder), Position = new Cell(2, 2), DueUtcTicks = now.AddHours(12).UtcTicks
+            } } };
+            world.Snakes.Clear();
+            world.Step(ColorGrid.Uniform(8, 8, founder.Skin), 0, now);
+            TestRunner.Check(world.Snakes.Count == 1 && world.Eggs.Count == 0 && !world.ShowComplete,
+                "Ignoring moon incubation allows a previously scheduled orphan egg to hatch before its deadline");
+        }
+
         private static void ABoardWithOnlyAnEggIsStillAlive()
         {
             var world = new World(8, 8, 44, null, 8);
@@ -246,13 +321,14 @@ namespace Znake.Tests
 
         private static void ExtinctionRunResumesFromItsReplayOffset()
         {
-            string folder = Path.Combine(Path.GetTempPath(), "Znake-extinction-" + Guid.NewGuid().ToString("N"));
+            string root = Path.Combine(Path.GetTempPath(), "Znake-extinction-" + Guid.NewGuid().ToString("N"));
+            string folder = Path.Combine(root, "run");
             try
             {
-                Directory.CreateDirectory(folder);
-                string bg = Path.Combine(folder, "bg.png");
+                Directory.CreateDirectory(root);
+                string bg = Path.Combine(root, "bg.png");
                 WriteSolidPng(bg, 8, 8, Color.Magenta);
-                string stopFile = Path.Combine(folder, "stop.flag");
+                string stopFile = Path.Combine(root, "stop.flag");
                 File.WriteAllText(stopFile, "stop");
                 int startExit = Znake.Headless.Program.Run(new[]
                 {
@@ -272,19 +348,20 @@ namespace Znake.Tests
                 TestRunner.Check(resumedExit == 0 && extinct.Status == "extinct" && extinct.UntilExtinction &&
                     extinct.Population == 0 && extinct.Steps > 1 && extinct.GameClockStart == stopped.GameClockStart,
                     "Resume keeps the game clock and runs past the ignored time limit until the last death");
-                string[] lines = File.ReadAllLines(logPath);
+                string[] lines = ReplayLogBlock.ReadLines(logPath).ToArray();
+                byte[] physical = File.ReadAllBytes(logPath);
                 TestRunner.Check(lines.LongLength == extinct.Steps + 2 && lines[0].Contains("\"untilExtinction\":true") &&
                     lines[1].Contains("\"population\":1") && lines.Last().Contains("\"type\":\"complete\"") &&
                     lines.Last().Contains("\"population\":0"), "Replay contains the opening, each step once, and zero survivors");
                 int terminalExit = Znake.Headless.Program.Run(new[] { "--folder", folder, "--resume", "--no-replay" });
-                TestRunner.Check(terminalExit == 0 && File.ReadAllLines(logPath).SequenceEqual(lines),
+                TestRunner.Check(terminalExit == 0 && File.ReadAllBytes(logPath).SequenceEqual(physical),
                     "Resuming an extinct checkpoint leaves the final tick and replay intact");
                 TestRunner.Check(ContinuationRejected(folder, "no living snakes or viable eggs"),
                     "A fully extinct committed source cannot start a continuation");
             }
             finally
             {
-                if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                if (Directory.Exists(root)) Directory.Delete(root, true);
             }
         }
 

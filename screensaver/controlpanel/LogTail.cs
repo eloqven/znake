@@ -71,7 +71,8 @@ namespace Znake.ControlPanel
                 string line = combined.Substring(lineStart, nl - lineStart).Trim();
                 lineStart = nl + 1;
                 if (line.Length == 0) continue;
-                Znake.Replay.Record parsed = TryParse(line);
+                // Each compressed block contains only snapshots; preview needs its latest state.
+                Znake.Replay.Record parsed = TryParse(ReplayLogBlock.LastSnapshot(line));
                 if (parsed == null) continue;
                 if (parsed.Type == "start")
                 {

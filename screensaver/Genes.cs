@@ -14,7 +14,7 @@ namespace Znake
         Learning, LearningOffset, SelfFeeding, ManeuverCost, StressSmoothing,
         BirthColorFeed, BirthColorGradient, VisionRadius, LengthComfort, FruitInheritance, SquareRecovery,
         FruitSurge, MissedMoveStress, StressJerk, MovementDrive, TailGrowthWindow, TailGrowthCost,
-        MovementCostMultiplier, FoodSeeking, Adventure, FruitGrowthOpacity, FallSusceptibility, Count
+        MovementCostMultiplier, FoodSeeking, Adventure, FruitGrowthOpacity, FallSusceptibility, Fertility, Count
     }
 
     [DataContract]
@@ -62,6 +62,12 @@ namespace Znake
             genes.SetPrototypeDefaults((int)Gene.SelfFeeding);
             foreach (Gene gene in EditableGenes)
             {
+                // Independent founder draw preserves the legacy RNG stream and prior allele values.
+                if (gene == Gene.Fertility)
+                {
+                    genes[gene] = RollValue(new SaverRandom(random.State ^ 0xC6BC2796u), 0, 0.35);
+                    continue;
+                }
                 double center = genes[gene];
                 double spread = center == 0 ? 0.01 : 0.05 * Math.Abs(center);
                 if (gene < Gene.SelfFeeding) { center = 0.0975; spread = 0.0725; }

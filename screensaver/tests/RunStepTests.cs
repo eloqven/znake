@@ -29,7 +29,10 @@ namespace Znake.Tests
                 var history = new Znake.ControlPanel.HistoryStore(folder);
                 using (var step = new Znake.ControlPanel.RunStep(settings, history, new Znake.ControlPanel.GridPreview()))
                 {
-                    step.StartRun(Path.Combine(folder, "run"), false);
+                    string destination = Path.Combine(folder, "run");
+                    step.StartRun(destination, false);
+                    TestRunner.Check(!Directory.Exists(destination),
+                        "The panel does not create or pollute a run destination before the runner claims it");
                     TestRunner.Check(step.Machine.State == Znake.ControlPanel.RunStepState.Failed &&
                         step.Machine.CanNewRun && !step.Machine.CanStop && !step.Machine.CanRender &&
                         !String.IsNullOrEmpty(step.Machine.FailureMessage),

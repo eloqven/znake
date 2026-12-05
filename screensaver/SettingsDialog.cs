@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -11,6 +11,8 @@ namespace Znake
         private readonly string root;
         private bool browserSkin;
         private double? timeScale;
+        private double? vineShrinkRate;
+        private bool vineRegeneration;
         private readonly CheckBox debug = new CheckBox { Text = "Show debug colors", AutoSize = true };
         private readonly CheckBox browserBerryAi = new CheckBox { Text = "Browser Berry AI", AutoSize = true };
         private readonly CheckBox lifelongBond = new CheckBox { Text = "Lifelong family bond", AutoSize = true };
@@ -103,6 +105,8 @@ namespace Znake
             flashFallLanding.Checked = settings.FlashFallLanding;
             browserSkin = settings.BrowserSkin;
             timeScale = settings.TimeScale;
+            vineShrinkRate = settings.VineShrinkRate;
+            vineRegeneration = settings.VineRegeneration;
             latitude.Text = Present(settings.Latitude);
             longitude.Text = Present(settings.Longitude);
             var overrides = settings.BirthOverrides();
@@ -124,6 +128,7 @@ namespace Znake
             var next = new SaverSettings
             {
                 Debug = debug.Checked, BrowserSkin = browserSkin, TimeScale = timeScale,
+                VineShrinkRate = vineShrinkRate, VineRegeneration = vineRegeneration,
                 BrowserBerryAi = browserBerryAi.Checked, LifelongBond = lifelongBond.Checked, BabyVision = babyVision.Checked,
                 FallingDamage = fallingDamage.Checked, FlashFallLanding = flashFallLanding.Checked
             };

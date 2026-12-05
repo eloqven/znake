@@ -1,6 +1,7 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.Serialization;
 
 namespace Znake
@@ -43,6 +44,9 @@ namespace Znake
         [DataMember(EmitDefaultValue = false)] public bool ArenaCleared;
         [DataMember(EmitDefaultValue = false)] public bool FallingDamage;
         [DataMember(EmitDefaultValue = false)] public bool FlashFallLanding;
+        [DataMember(EmitDefaultValue = false)] public bool VineRegeneration;
+        [DataMember(EmitDefaultValue = false)] public bool IgnoreFullMoonIncubation = false;
+        [DataMember(EmitDefaultValue = false)] public double? VineShrinkRate = null;
         [DataMember(EmitDefaultValue = false)] public FallFlash FallLandingFlash;
         [DataMember(EmitDefaultValue = false)] public string SourceRunFolder = null;
         [DataMember(EmitDefaultValue = false)] public long? SourceRunTick = null;
@@ -147,6 +151,8 @@ namespace Znake
             FallLandingFlash = null;
 
             Snake[] active = Snakes.ToArray();
+            foreach (Snake mother in active)
+                if (mother.MaternalStabilityTicks > 0) mother.MaternalStabilityTicks--;
             CollectReadyEggs(random);
             Snake selected = ManualSnake;
             foreach (Snake snake in active)
@@ -159,7 +165,7 @@ namespace Znake
                     point => Stamp(snake, point, night, random),
                     point => Arrive(snake, point, night, random), habitat, steering);
                 if (ShowActive) ShowMoves += snake.Moves - moves;
-                if (steering == null || !steering.Paused) LayEgg(snake);
+                if (steering == null || !steering.Paused) LayEgg(snake, random);
 
                 if (snake.Body.Count == 0)
                 {
@@ -179,7 +185,7 @@ namespace Znake
             foreach (Snake snake in Snakes) UpdateFamily(snake);
 
             if (decompose)
-                Ecology.Advance(this, seconds, night);
+                Ecology.Advance(this, seconds, night, random);
             TryVisitor(random, night, seconds);
             RandomState = random.State;
             Ticks++;
@@ -198,7 +204,7 @@ namespace Znake
                 point => Stamp(snake, point, night, random),
                 point => Arrive(snake, point, night, random), this, control);
             if (ShowActive) ShowMoves += snake.Moves - moves;
-            LayEgg(snake);
+            LayEgg(snake, random);
             RandomState = random.State;
             if (snake.Body.Count == 0)
             {
@@ -275,6 +281,7 @@ namespace Znake
             List<Cell> body = BuildInArenaBody(head, length, random, occupiedCells, out heading);
             snake.Body = body;
             snake.SegmentOpacities = null;
+            snake.SplitTailPass = false;
             snake.Heading = heading;
             snake.Entering = false;
             snake.Speed = 1;
@@ -434,26 +441,15 @@ namespace Znake
         private Snake SplitTail(Snake parent, int cut, double night, bool browserSkin)
         {
             int remaining = cut + 1;
-            Cell tip = parent.Body[parent.Body.Count - 1];
-            int layers = browserSkin || parent.SplitTailOpacity.HasValue ? 1 : SegmentCount(tip);
-            double originalTip = parent.FruitOpacityAt(parent.Body.Count - 1).HasValue ? 1 :
-                (browserSkin ? parent.BrowserTailOpacity(night) : parent.TailOpacity(night));
-            double oldTip = parent.SplitTailOpacity ?? originalTip;
-            if (layers > 1) oldTip *= OverlapOpacity / layers;
-            double half = browserSkin ? 0.325 : 0.5;
+            var oldFraction = parent.TailUnits;
+            const double half = 0.5;
             List<Cell> detached = parent.Body.GetRange(cut, parent.Body.Count - cut);
             detached.Reverse();
-            List<double?> detachedOpacities = null;
-            if (parent.SegmentOpacities != null)
-            {
-                detachedOpacities = parent.SegmentOpacities.GetRange(cut, detached.Count);
-                detachedOpacities.Reverse();
-                parent.SegmentOpacities.RemoveRange(remaining, parent.SegmentOpacities.Count - remaining);
-            }
             parent.Body.RemoveRange(remaining, parent.Body.Count - remaining);
             if (parent.LayerOrder != null)
                 parent.LayerOrder.RemoveRange(remaining, parent.LayerOrder.Count - remaining);
-            parent.SplitTailOpacity = half;
+            parent.SetTailFraction(half);
+            parent.SplitTailPass = true;
 
             int limit = remaining - 1;
             bool multiple = detached.Count > limit;
@@ -474,11 +470,13 @@ namespace Znake
                     MutatedChannels = parent.MutatedChannels,
                     Speed = parent.Speed,
                     StaysInArena = parent.StaysInArena,
-                    DependentParentId = BrowserBerryRules == null ? null : (long?)parent.Id,
-                    SegmentOpacities = detachedOpacities == null ? null : detachedOpacities.GetRange(start, body.Count),
-                    SplitHeadOpacity = start == 0 ? (double?)oldTip : null,
-                    SplitTailOpacity = start + body.Count == detached.Count ? (double?)half : null
+                    DependentParentId = BrowserBerryRules == null ? null : (long?)parent.Id
                 };
+                // Reversed tip deficit is placed at the clone's tail; shared cut cell contributes half to each side.
+                bool atCut = start + body.Count == detached.Count;
+                if (start == 0) clone.SetTailUnits(oldFraction);
+                if (atCut) clone.ShrinkTail(half);
+                if (atCut && clone.Body.Count > 0 && clone.Body[clone.Body.Count-1].Equals(parent.Body[parent.Body.Count-1])) clone.SplitTailPass = true;
                 if (NextLayerOrder > 0) PlaceInitialLayers(clone);
                 Snakes.Add(clone);
             }
@@ -486,24 +484,45 @@ namespace Znake
             return clone;
         }
 
-        private void LayEgg(Snake snake)
+        private void LayEgg(Snake snake, SaverRandom random)
         {
-            if (!eggClock.HasValue) return;
-            if (snake.Body.Count < 21)
+            if (!eggClock.HasValue || snake.Body.Count == 0) return;
+            int fullLength = snake.Body.Count - (snake.TailUnits < LengthArithmetic.One ? 1 : 0);
+            if (snake.LaidEggAtLength && fullLength < (snake.EggLayingThreshold == 0 ? 21 : snake.EggLayingThreshold))
+            {
                 snake.LaidEggAtLength = false;
-            if (snake.Body.Count < 21 || snake.LaidEggAtLength ||
-                snake.Entering || snake.Exiting || HasEgg(snake.Id))
+                snake.EggLayingThreshold = 0;
+            }
+            if (fullLength < 5 || snake.LaidEggAtLength || snake.MaternalStable || snake.Entering || snake.Exiting || HasEgg(snake.Id))
                 return;
+            if (snake.EggLayingThreshold == 0)
+            {
+                double fertility = snake.Express(Gene.Fertility, 0);
+                // Neutral legacy genomes do not need a threshold draw.
+                if (fertility != 0) snake.ActivateGene(Gene.Fertility);
+                snake.EggLayingThreshold = fertility == 0 ? 21 : Reproduction.Threshold(fertility, random.Next());
+            }
+            if (fullLength < snake.EggLayingThreshold) return;
             Cell nest = snake.Body[snake.Body.Count - 1];
             if (!Contains(nest) || (Eggs != null && Eggs.Values.Any(egg => egg.Position.Equals(nest))))
                 return;
             if (Eggs == null) Eggs = new Dictionary<long, Egg>();
-            Eggs.Add(snake.Id, new Egg
+            int litter = Reproduction.Litter(fullLength, random.Next());
+            int contribution = Reproduction.Contribution(fullLength);
+            var clutch = new Egg
             {
+                LitterSize = litter,
+                ContributionSquares = contribution,
+                LayingSkin = snake.Skin,
                 Position = nest,
-                DueUtcTicks = Daylight.NextWidgetFullMoon(eggClock.Value, eggLatitude, eggLongitude).UtcDateTime.Ticks,
+                DueUtcTicks = (IgnoreFullMoonIncubation ? eggClock.Value :
+                    Daylight.NextWidgetFullMoon(eggClock.Value, eggLatitude, eggLongitude)).UtcDateTime.Ticks,
                 Parent = SpeciesTemplate.FromSnake(snake)
-            });
+            };
+            // Transfer exact physical mass into the clutch now, so orphan hatching cannot
+            // duplicate or lose the mother's reserved investment during incubation.
+            snake.ShrinkTailUnits(clutch.BabyUnits * litter);
+            Eggs.Add(snake.Id, clutch);
             snake.LaidEggAtLength = true;
         }
 
@@ -511,7 +530,8 @@ namespace Znake
 
         private bool EggReady(Egg egg)
         {
-            return eggClock.HasValue && eggClock.Value.UtcDateTime.Ticks >= egg.DueUtcTicks && Contains(egg.Position);
+            return eggClock.HasValue && (IgnoreFullMoonIncubation ||
+                eggClock.Value.UtcDateTime.Ticks >= egg.DueUtcTicks) && Contains(egg.Position);
         }
 
         internal int? NestHeading(Snake parent)
@@ -535,18 +555,81 @@ namespace Znake
 
         private void Hatch(long parentId, Egg egg, Snake parent, SaverRandom random)
         {
-            var baby = new Snake(NewId(), false, egg.Parent.Genes.Copy(), egg.Parent.BirthColor,
-                new List<Cell> { egg.Position }, parent == null ? 0 : parent.Heading) { MutatedChannels = egg.Parent.Channels };
-            if (BrowserBerryRules != null)
-            {
-                if (parent != null) baby.DependentParentId = parent.Id;
-                BrowserBerryAi.MutateHatchlingGenes(baby.Genes, random);
-            }
-            baby.StaysInArena = ShowActive || (parent != null && parent.StaysInArena);
+            int count = egg.LitterSize == 0 ? 1 : egg.LitterSize;
+            BigInteger tail;
+            BigInteger whole = BigInteger.DivRem(egg.BabyUnits, LengthArithmetic.One, out tail);
+            int cells = checked((int)whole + (tail.IsZero ? 0 : 1));
+            var bodies = HatchBodies(egg.Position, count, cells, random);
+            Rgb birthSkin = parent == null ? egg.LayingSkin.GetValueOrDefault(egg.Parent.BirthColor) : parent.Skin;
+            ColorChannels channels = parent == null ? egg.Parent.Channels : parent.Sensitivity;
+            if (parent != null) parent.MaternalStabilityTicks = 84 + random.Index(11);
             EnsureLayers();
-            PlaceInitialLayers(baby);
-            Snakes.Add(baby);
+            foreach (List<Cell> body in bodies)
+            {
+                int heading = parent == null ? 0 : parent.Heading;
+                if (body.Count > 1)
+                {
+                    int d = Array.IndexOf(Cell.Directions, new Cell(body[0].X-body[1].X, body[0].Y-body[1].Y));
+                    if (d >= 0) heading = d;
+                }
+                var baby = new Snake(NewId(), false, egg.Parent.Genes.Copy(), birthSkin, body, heading)
+                    { MutatedChannels = channels };
+                if (!tail.IsZero) baby.SetTailUnits(tail);
+                if (BrowserBerryRules != null)
+                {
+                    if (parent != null) baby.DependentParentId = parent.Id;
+                    BrowserBerryAi.MutateHatchlingGenes(baby.Genes, random);
+                }
+                if (egg.LitterSize != 0 && random.Next() < 0.35)
+                    baby.Genes[Gene.Fertility] = Numbers.Finite(baby.Genes[Gene.Fertility] + random.Between(-0.10, 0.10));
+                baby.StaysInArena = ShowActive || (parent != null && parent.StaysInArena);
+                PlaceInitialLayers(baby);
+                Snakes.Add(baby);
+            }
             Eggs.Remove(parentId);
+        }
+
+        // The normal case is a contiguous serpentine path starting at the nest.
+        // Each sibling receives its own nonoverlapping run of cells. If a board
+        // is too small for the entire clutch, use the existing layered spawn rules.
+        private List<List<Cell>> HatchBodies(Cell nest, int count, int cells, SaverRandom random)
+        {
+            var result = new List<List<Cell>>();
+            long area = (long)Width * Height;
+            long total = (long)count * cells;
+            long index = (long)nest.Y * Width + (nest.Y % 2 == 0 ? nest.X : Width - 1 - nest.X);
+            if (total <= area)
+            {
+                int dir = index + total <= area ? 1 : -1;
+                if (dir < 0 && index - total + 1 < 0)
+                {
+                    dir = 1;
+                    index = Math.Min(index, area-total);
+                }
+                for (int baby = 0; baby < count; baby++)
+                {
+                    var body = new List<Cell>(cells);
+                    for (int i = 0; i < cells; i++, index += dir)
+                    {
+                        int y = (int)(index / Width), x = (int)(index % Width);
+                        body.Add(new Cell(y % 2 == 0 ? x : Width-1-x, y));
+                    }
+                    result.Add(body);
+                }
+                return result;
+            }
+            var heads = new HashSet<Cell>();
+            var occupied = new HashSet<Cell>();
+            for (int baby = 0; baby < count; baby++)
+            {
+                Cell head = baby == 0 || heads.Count >= area ? nest : PickFreeCell(random, heads);
+                int unused;
+                List<Cell> body = cells == 1 ? new List<Cell> { head } : BuildInArenaBody(head, cells, random, occupied, out unused);
+                heads.Add(head);
+                foreach (Cell point in body) occupied.Add(point);
+                result.Add(body);
+            }
+            return result;
         }
 
         internal Snake DependentParent(Snake child)
@@ -650,6 +733,8 @@ namespace Znake
             {
                 foreach (VineSquare square in vine.Squares)
                     square.Position = square.Position.Move(shift);
+                if (vine.LastSquare1.HasValue) vine.LastSquare1 = vine.LastSquare1.Value.Move(shift);
+                if (vine.LastSquare2.HasValue) vine.LastSquare2 = vine.LastSquare2.Value.Move(shift);
                 vine.Squares.RemoveAll(square => !Contains(square.Position));
                 if (WidgetSquare != 0 && !Ecology.IsActive(vine)) vine.Inactive = true;
             }
@@ -1018,6 +1103,8 @@ namespace Znake
             {
                 foreach (VineSquare square in vine.Squares)
                     square.Position = Map(square.Position, oldWidth, oldHeight);
+                if (vine.LastSquare1.HasValue) vine.LastSquare1 = Map(vine.LastSquare1.Value, oldWidth, oldHeight);
+                if (vine.LastSquare2.HasValue) vine.LastSquare2 = Map(vine.LastSquare2.Value, oldWidth, oldHeight);
             }
             foreach (Fruit fruit in Fruits)
                 fruit.Position = Map(fruit.Position, oldWidth, oldHeight);

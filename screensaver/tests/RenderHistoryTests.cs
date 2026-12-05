@@ -8,26 +8,48 @@ namespace Znake.Tests
         public static void Run()
         {
             RenderStepArgsBuilder();
+            RenderProgressProtocol();
             RenderJsonCreation();
             ReRenderWithoutRunner();
             HistoryStarPersistence();
             CompareViewSeriesParsing();
         }
 
+        private static void RenderProgressProtocol()
+        {
+            RenderProgress p;
+            var sample=new RenderProgress("frames",250,1000,"libx264",5000);
+            TestRunner.Check(RenderProgress.TryParse(sample.Line(),out p)&&p.Done==250&&p.Total==1000,
+                "Render progress protocol preserves exact frame counts");
+            TestRunner.Near(p.Percent,25,0,"Frame progress is exact");
+            TestRunner.Near(p.FramesPerSecond,50,0,"Throughput uses measured wall time");
+            TestRunner.Near(p.RemainingSeconds.Value,15,0,"ETA uses remaining frames and throughput");
+            TestRunner.Near(new RenderProgress("finalize",1000,1000,"libx264",5000).Percent,99.9,0,
+                "Submitted frames alone cannot report completion");
+            TestRunner.Near(new RenderProgress("complete",1000,1000,"libx264",5000).Percent,100,0,
+                "Published output reports completion");
+            TestRunner.Check(!RenderProgress.TryParse("streamed 250 frames",out p) &&
+                !RenderProgress.TryParse(new RenderProgress("frames",1001,1000,"libx264",1).Line(),out p) &&
+                !RenderProgress.TryParse(new RenderProgress("complete",1,2,"libx264",1).Line(),out p),
+                "Malformed or incomplete progress is rejected");
+            TestRunner.Check(RenderProgress.TryParse(new RenderProgress("retry",0,1000,"libx264",0).Line(),out p)&&
+                p.Percent==0&&!p.RemainingSeconds.HasValue,"Fallback resets percentage and ETA");
+        }
+
         private static void RenderStepArgsBuilder()
         {
             double fps   = 30.0;
-            double speed = 13.0;
+            string ratio = "1/60";
             bool   vision = true;
             string enc   = "auto";
             string logPath = "/run/show.log.jsonl";
             string mp4   = "/run/output.mp4";
 
-            string args = Znake.ControlPanel.RenderStep.BuildReplayArgs(logPath, mp4, fps, speed, enc, vision);
+            string args = Znake.ControlPanel.RenderStep.BuildReplayArgs(logPath, mp4, fps, ratio, enc, vision);
 
             TestRunner.Check(args.Contains("--fps 30"),    "RenderStep: fps 30");
-            TestRunner.Check(args.Contains("--speed 13"),  "RenderStep: speed 13");
-            TestRunner.Check(args.Contains("--game-time"), "RenderStep renders by recorded game time");
+            TestRunner.Check(args.Contains("--ticks-per-frame 1/60"), "RenderStep: exact fractional ticks per frame");
+            TestRunner.Check(!args.Contains("--speed") && !args.Contains("--game-time"), "RenderStep uses frame-relative timing");
             TestRunner.Check(args.Contains("--vision"),    "RenderStep: vision flag");
             TestRunner.Check(args.Contains("--encoder auto"), "RenderStep: encoder auto");
             TestRunner.Check(args.Contains("--log \"/run/show.log.jsonl\""), "RenderStep: --log flag");
@@ -48,7 +70,7 @@ namespace Znake.Tests
                 var sidecar = new Znake.ControlPanel.RenderSidecar
                 {
                     Fps           = 12.5,
-                    Speed         = 1.0,
+                    TicksPerFrame = "1/60",
                     VisionOverlay = true,
                     Encoder       = "cpu",
                     Mp4File       = "output.mp4",
@@ -64,6 +86,7 @@ namespace Znake.Tests
                 TestRunner.Check(list.Count == 1, "History has one entry after RecordRender");
                 TestRunner.Check(list[0].RenderInfo != null, "RenderInfo populated");
                 TestRunner.Check(list[0].RenderInfo.Fps == 12.5, "RenderInfo Fps correct");
+                TestRunner.Check(list[0].RenderInfo.TicksPerFrame == "1/60", "RenderInfo ratio preserved exactly");
             }
             finally
             {

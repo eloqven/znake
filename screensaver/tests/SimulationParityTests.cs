@@ -251,8 +251,7 @@ namespace Znake.Tests
                 snake.Genes[Gene.FallSusceptibility] = -10;
                 snake.Genes[Gene.Length13] = 0.00165;
                 snake.QueueFruitGrowth(101.75);
-                snake.SegmentOpacities = new List<double?>(snake.Body.Count);
-                for (int i = 0; i < snake.Body.Count; i++) snake.SegmentOpacities.Add((double?)0.7);
+                snake.SetTailFraction(0.7);
             }
             var clone = Clone(reference);
             RunSteps(reference, grid, night, 10);

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 
 namespace Znake.Tests
@@ -7,19 +7,21 @@ namespace Znake.Tests
     {
         public static void Run()
         {
-            ZoomOptionsFourValues();
+            ZoomOptionsSixValues(); PreviewCadence();
             PresetCrud();
             FolderSuffixing();
             BackgroundDimReadOnly();
             CliArgBuilder();
             SetupConfigNormalize();
+            ZeroValuesAndCopy();
+            VineShrinkRateRoundTrips();
         }
 
-        private static void ZoomOptionsFourValues()
+        private static void ZoomOptionsSixValues()
         {
-            // The SetupConfig.NormalizeDefaults only accepts {8,13,21,34}
+            // The SetupConfig.NormalizeDefaults only accepts {5,8,13,21,34,55}
             var cfg = new Znake.ControlPanel.SetupConfig();
-            foreach (int valid in new[] { 8, 13, 21, 34 })
+            foreach (int valid in new[] { 5, 8, 13, 21, 34, 55 })
             {
                 cfg.Square = valid;
                 cfg.NormalizeDefaults();
@@ -28,6 +30,21 @@ namespace Znake.Tests
             cfg.Square = 99;
             cfg.NormalizeDefaults();
             TestRunner.Check(cfg.Square == 8, "Zoom 99 normalized to 8");
+        }
+
+        private static void PreviewCadence()
+        {
+            var cfg = new Znake.ControlPanel.SetupConfig();
+            TestRunner.Check(cfg.PreviewRefreshTicks == 5, "Preview default five ticks");
+            cfg.PreviewRefreshTicks = 13;
+            TestRunner.Check(cfg.Clone().PreviewRefreshTicks == 13, "Preview clone preserves tick interval");
+            cfg.PreviewRefreshTicks = 0; cfg.NormalizeDefaults();
+            TestRunner.Check(cfg.PreviewRefreshTicks == 5, "Missing or invalid tick interval defaults to five");
+            TestRunner.Check(Znake.ControlPanel.RunStep.ShouldRefreshPreview(-1, 0, 5, false), "Initial preview");
+            TestRunner.Check(!Znake.ControlPanel.RunStep.ShouldRefreshPreview(10, 14, 5, false), "Preview waits for five ticks");
+            TestRunner.Check(Znake.ControlPanel.RunStep.ShouldRefreshPreview(10, 15, 5, false), "Preview refreshes on threshold");
+            TestRunner.Check(Znake.ControlPanel.RunStep.ShouldRefreshPreview(10, 23, 5, false), "Preview catches up to newest tick");
+            TestRunner.Check(Znake.ControlPanel.RunStep.ShouldRefreshPreview(10, 11, 5, true), "Final preview always shown");
         }
 
         private static void PresetCrud()
@@ -108,7 +125,7 @@ namespace Znake.Tests
             settings.Setup.Cast = 89;
             settings.Setup.Seed = 20261127;
             settings.Setup.SpawnMode = "edge";
-            settings.Setup.SnapshotSeconds = 1;
+            settings.Setup.PreviewRefreshTicks = 5;
             settings.Setup.DurationSeconds = 7200;
 
             var step = new Znake.ControlPanel.SetupStep(settings, new Znake.ControlPanel.PresetStore(System.IO.Path.GetTempPath()));
@@ -147,13 +164,88 @@ namespace Znake.Tests
                 "Resuming lets the checkpoint determine its rules and recorded background");
         }
 
+        private static void ZeroValuesAndCopy()
+        {
+            var cfg=new Znake.ControlPanel.SetupConfig{DurationSeconds=0,VineShrinkRate=0};cfg.NormalizeDefaults();
+            TestRunner.Check(cfg.DurationSeconds==0&&cfg.VineShrinkRate==0,"Explicit zero values survive normalization");
+            string args=Znake.ControlPanel.SetupStep.BuildRunnerArgs(cfg,"C:\\test folder","C:\\test folder\\stop.signal",false,false);
+            TestRunner.Check(args.Contains("--until-extinction")&&!args.Contains("--seconds")&&args.Contains("--vine-shrink-rate 0"),"Zero values reach actual headless command");
+            TestRunner.Check(!args.Contains("--vine-regeneration"),"Legacy ecology is the default");
+            TestRunner.Check(!args.Contains("--ignore-full-moon-incubation"),"Moon incubation remains the default");
+            cfg.IgnoreFullMoonIncubation=true;
+            TestRunner.Check(cfg.Clone().IgnoreFullMoonIncubation,"Setup clone preserves incubation mode");
+            TestRunner.Check(Znake.ControlPanel.SetupStep.BuildRunnerArgs(cfg,null,null,false,false).Contains("--ignore-full-moon-incubation"),"Incubation checkbox reaches runner");
+            TestRunner.Check(!Znake.ControlPanel.SetupStep.BuildRunnerArgs(cfg,null,null,true,false).Contains("--ignore-full-moon-incubation"),"Resume retains checkpoint incubation mode");
+            cfg.VineRegeneration=true;
+            TestRunner.Check(cfg.Clone().VineRegeneration,"Setup clone preserves regeneration mode");
+            TestRunner.Check(Znake.ControlPanel.SetupStep.BuildRunnerArgs(cfg,null,null,false,false).Contains("--vine-regeneration"),"Regeneration checkbox reaches runner");
+            TestRunner.Check(!Znake.ControlPanel.SetupStep.BuildRunnerArgs(cfg,null,null,true,false).Contains("--vine-regeneration"),"Resume keeps checkpoint ecology");
+            string command=Znake.ControlPanel.SetupStep.PowerShellCommand("C:\\Program Files\\Znake.exe",args);
+            TestRunner.Check(command.StartsWith("& 'C:\\Program Files\\Znake.exe'")&&command.Contains("'C:\\test folder'"),"Copy command safely quotes executable and path");
+        }
+
+        private static void VineShrinkRateRoundTrips()
+        {
+            foreach (double rate in new[] { 0.0, 0.003, 0.125, 1.0, 10.01, Double.MaxValue })
+            {
+                var cfg = Znake.ControlPanel.SetupConfig.CreateDefault();
+                cfg.VineShrinkRate = rate;
+                string args = Znake.ControlPanel.SetupStep.BuildRunnerArgs(cfg, null, null, false, false);
+                string continued = Znake.ControlPanel.SetupStep.BuildRunnerArgs(cfg, null, null, false, false, "C:\\test-source");
+                TestRunner.Check(continued.Contains("--vine-shrink-rate " + rate.ToString("R", System.Globalization.CultureInfo.InvariantCulture)),
+                    "Continue sends even the default shrink rate explicitly");
+                string expected = rate == 1.0 ? "" : "--vine-shrink-rate " +
+                    rate.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                TestRunner.Check(rate == 1.0 ? !args.Contains("--vine-shrink-rate") : args.Contains(expected),
+                    "Vine shrink CLI round-trips " + rate.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+            }
+
+            string root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "znake-rate-presets-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(root);
+            try
+            {
+                var store = new Znake.ControlPanel.PresetStore(root);
+                var settings = new Znake.ControlPanel.AppSettings();
+                settings.Setup.VineShrinkRate = Double.MaxValue;
+                using (var step = new Znake.ControlPanel.SetupStep(settings, store))
+                {
+                    var field = typeof(Znake.ControlPanel.SetupStep).GetField("txtVineShrinkRate",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    var box = (System.Windows.Forms.TextBox)field.GetValue(step);
+                    TestRunner.Check(box.Text == Double.MaxValue.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+                        "Initial settings safely display a very large finite shrink rate");
+                }
+
+                var preset = Znake.ControlPanel.SetupConfig.CreateDefault();
+                preset.VineShrinkRate = 10.01;
+                store.Save("large-rate", preset);
+                settings.Setup.VineShrinkRate = 1;
+                using (var step = new Znake.ControlPanel.SetupStep(settings, store))
+                {
+                    var listField = typeof(Znake.ControlPanel.SetupStep).GetField("lstPresets",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    var list = (System.Windows.Forms.ListBox)listField.GetValue(step);
+                    list.SelectedIndex = 0;
+                    var load = typeof(Znake.ControlPanel.SetupStep).GetMethod("OnPresetLoad",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    load.Invoke(step, new object[] { step, EventArgs.Empty });
+                    TestRunner.Near(settings.Setup.VineShrinkRate, 10.01, 0,
+                        "Preset selection preserves shrink rates above the old editor cap");
+                }
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(root, true); } catch (Exception) { }
+            }
+        }
+
         private static void SetupConfigNormalize()
         {
-            var cfg = new Znake.ControlPanel.SetupConfig { Cast = 0, DurationSeconds = -1, SnapshotSeconds = -1, Pace = -1, SpawnMode = "unknown" };
+            var cfg = new Znake.ControlPanel.SetupConfig { Cast = 0, DurationSeconds = -1, PreviewRefreshTicks = -1, Pace = -1, SpawnMode = "unknown" };
             cfg.NormalizeDefaults();
             TestRunner.Check(cfg.Cast > 0,                "NormalizeDefaults: Cast > 0");
             TestRunner.Check(cfg.DurationSeconds > 0,     "NormalizeDefaults: Duration > 0");
-            TestRunner.Check(cfg.SnapshotSeconds > 0,     "NormalizeDefaults: Snapshot > 0");
+            TestRunner.Check(cfg.PreviewRefreshTicks > 0,     "NormalizeDefaults: Snapshot > 0");
             TestRunner.Check(cfg.Pace == 0,               "NormalizeDefaults: Pace clamped to 0");
             TestRunner.Check(cfg.SpawnMode == "edge",     "NormalizeDefaults: SpawnMode fallback to edge");
         }

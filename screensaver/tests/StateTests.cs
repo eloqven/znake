@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -15,6 +15,7 @@ namespace Znake.Tests
             {
                 var settings = new SaverSettings();
                 settings.Debug = false;
+                settings.VineRegeneration=true;settings.VineShrinkRate=0;settings.TimeScale=0;
                 settings.Latitude = 47;
                 settings.Longitude = 28.8;
                 settings.Genes["Length13"] = 1;
@@ -24,11 +25,12 @@ namespace Znake.Tests
                 TestRunner.Check(!readSettings.Debug && readSettings.Latitude == 47 &&
                     readSettings.BirthOverrides()[Gene.Length13] == 1, "Settings and overrides round-trip");
 
+                TestRunner.Check(readSettings.VineRegeneration && readSettings.VineShrinkRate==0 && readSettings.TimeScale==0,"Screensaver ecology and pause settings round-trip");
                 using (var store = StateStore.Open(folder))
                 {
                     TestRunner.Check(store != null, "One writer can open the profile");
                     TestRunner.Check(StateStore.Open(folder) == null, "The running profile rejects a second writer");
-                    var original = new World(13, 9, 662, null);
+                    var original = new World(13, 9, 662, null) { VineShrinkRate = 0.003 };
                     Snake snake = original.Snakes.Single();
                     snake.Body[1] = snake.Body[0];
                     snake.SprintRemaining = 0.7;
@@ -50,6 +52,8 @@ namespace Znake.Tests
                     World resumed = store.Load(clock);
                     TestRunner.Check(resumed.Snakes.Any(item => item.Id == visitor.Id) &&
                         resumed.Fruits.Single().VineId == resumed.Vines.Single().Id, "Resume keeps visible visitors and fruit ownership");
+                    TestRunner.Check(resumed.VineShrinkRate == 0.003,
+                        "Checkpoint persists the effective vine shrink rate");
                     TestRunner.Check(resumed.Snakes[0].Body[0].Equals(resumed.Snakes[0].Body[1]),
                         "Checkpoint resume keeps overlapping body segments");
                     TestRunner.Near(resumed.Snakes[0].SprintRemaining, 0.7, 1e-9, "Resume retains sprint time");
@@ -104,7 +108,7 @@ namespace Znake.Tests
             original.Genes[Gene.FruitGrowthOpacity] = 4.2;
             original.Genes[Gene.FallSusceptibility] = -3.7;
             original.QueueFruitGrowth(4.2);
-            original.SegmentOpacities = original.Body.Select(cell => (double?)0.35).ToList();
+            original.SetTailFraction(0.35);
             SpeciesTemplate template = SpeciesTemplate.FromSnake(original);
             world.Eggs = new Dictionary<long, Egg> { { original.Id, new Egg
             {
@@ -118,7 +122,7 @@ namespace Znake.Tests
                 TestRunner.Check(saved.FallingDamage && saved.FlashFallLanding &&
                     saved.Snakes[0].FruitGrowthAwards.Single().WholeSquares == 4 &&
                     Math.Abs(saved.Snakes[0].FruitGrowthAwards.Single().PartialSquare - 0.2) < 1e-12 &&
-                    saved.Snakes[0].SegmentOpacities.All(value => value == 0.35) &&
+                    saved.Snakes[0].TailFraction == 0.35 && saved.Snakes[0].SegmentOpacities == null &&
                     saved.Eggs[original.Id].Parent.Genes[Gene.FallSusceptibility] == -3.7,
                     "Checkpoint loads pending growth, partial body squares, unrestricted alleles and both fall options");
                 world.RemoveAllSnakes();
@@ -247,6 +251,8 @@ namespace Znake.Tests
                 TestRunner.Check(resumed.Vines.Single().Squares.Count == 0 &&
                     resumed.Fruits.Single().VineId == stem.Id,
                     "Fruit can spend the last nutrient unit and resume with its source vine");
+                TestRunner.Check(resumed.Vines.Single().LastSquare1.HasValue,
+                    "Fruit depletion preserves the last vine coordinate in the checkpoint");
             }
         }
 

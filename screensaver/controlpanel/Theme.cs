@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -126,7 +126,8 @@ namespace Znake.ControlPanel
             if (control is Label)
             {
                 string tag = control.Tag as string;
-                if (tag == "muted") control.ForeColor = palette.Muted;
+                if (tag != null && tag.StartsWith("param:")) control.ForeColor = PanelLayout.ParameterColor(palette,tag.Substring(6));
+                else if (tag == "muted") control.ForeColor = palette.Muted;
                 else if (tag == "accent") control.ForeColor = palette.Accent;
                 else if (tag == "danger") control.ForeColor = palette.Danger;
                 else if (tag == "warning") control.ForeColor = palette.Warning;

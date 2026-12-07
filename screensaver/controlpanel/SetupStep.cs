@@ -17,6 +17,8 @@ namespace Znake.ControlPanel
         private AppSettings settings;
         private readonly PresetStore presets;
         private bool suppressEvents;
+        private Process diagnosticProcess;
+        private RenderJob diagnosticJob;
 
         // ── controls ─────────────────────────────────────────────────────────
         private readonly TextBox txtBackground   = new TextBox { ReadOnly = false };
@@ -416,8 +418,12 @@ namespace Znake.ControlPanel
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
+                RenderJob job = RenderJob.Create();
+                diagnosticJob = job;
                 using (var proc = Process.Start(start))
                 {
+                    diagnosticProcess = proc;
+                    if (job != null) job.TryAssign(proc);
                     var error = proc.StandardError.ReadToEndAsync();
                     var output = probeGpu ? proc.StandardOutput.ReadToEndAsync() : null;
                     Task readOutput = (Task)output ?? proc.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
@@ -448,8 +454,31 @@ namespace Znake.ControlPanel
             }
             finally
             {
+                diagnosticProcess = null;
+                RenderJob job = diagnosticJob;
+                diagnosticJob = null;
+                if (job != null) job.Dispose();
                 if (!IsDisposed) btnDryRun.Enabled = true;
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Process proc = diagnosticProcess;
+                diagnosticProcess = null;
+                RenderJob job = diagnosticJob;
+                diagnosticJob = null;
+                if (job != null) job.TryTerminate();
+                if (job != null) job.Dispose();
+                if (proc != null)
+                {
+                    try { if (!proc.HasExited) proc.Kill(); }
+                    catch (Exception) { }
+                }
+            }
+            base.Dispose(disposing);
         }
 
         private void SetDryResult(bool ok, string detail)

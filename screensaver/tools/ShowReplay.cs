@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace Znake.Replay
 {
@@ -122,22 +123,84 @@ namespace Znake.Replay
     }
 #pragma warning restore 0649
 
+    [DataContract]
+    internal sealed class ReplayRenderMetadata
+    {
+        [DataMember(Name = "timeline")] public string Timeline = "";
+        [DataMember(Name = "fps")] public double Fps;
+        [DataMember(Name = "ticksPerFrame")] public string TicksPerFrame = "";
+        [DataMember(Name = "initialTick")] public long InitialTick;
+        [DataMember(Name = "finalTick")] public long FinalTick;
+        [DataMember(Name = "frameCount")] public long FrameCount;
+        [DataMember(Name = "requestedEncoder")] public string RequestedEncoder = "";
+        [DataMember(Name = "actualEncoder")] public string ActualEncoder = "";
+        [DataMember(Name = "renderer")] public string Renderer = "";
+        [DataMember(Name = "fallback", EmitDefaultValue = false)] public bool Fallback;
+        [DataMember(Name = "fallbackReason", EmitDefaultValue = false)] public string FallbackReason;
+        [DataMember(Name = "mp4File", EmitDefaultValue = false)] public string Mp4File;
+        [DataMember(Name = "validationSeconds", EmitDefaultValue = false)] public double ValidationSeconds;
+        [DataMember(Name = "encodeSeconds", EmitDefaultValue = false)] public double EncodeSeconds;
+        [DataMember(Name = "paintSeconds", EmitDefaultValue = false)] public double PaintSeconds;
+        [DataMember(Name = "readbackSeconds", EmitDefaultValue = false)] public double ReadbackSeconds;
+        [DataMember(Name = "pipeSeconds", EmitDefaultValue = false)] public double PipeSeconds;
+        [DataMember(Name = "publishSeconds", EmitDefaultValue = false)] public double? PublishSeconds;
+        [DataMember(Name = "totalSeconds", EmitDefaultValue = false)] public double? TotalSeconds;
+        [DataMember(Name = "renderedUtc")] public string RenderedUtc = "";
+    }
+
+    // Cooperative cancellation shared by the replay executable and the panel.
+    // The file is polled between frames and while waiting for FFmpeg to exit.
+    internal sealed class ExportCancellation
+    {
+        private readonly string path;
+        internal ExportCancellation(string path)
+        {
+            this.path = String.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
+        }
+        internal bool IsCancellationRequested
+        {
+            get { return Program.ConsoleCanceled || (path != null && File.Exists(path)); }
+        }
+        internal void ThrowIfCancellationRequested()
+        {
+            if (IsCancellationRequested) throw new OperationCanceledException("Export canceled.");
+        }
+    }
+
+    internal sealed class StreamResult
+    {
+        internal int ExitCode;
+        internal long FramesWritten;
+        internal double ElapsedSeconds;
+        internal double PaintSeconds;
+        internal double ReadbackSeconds;
+        internal double PipeSeconds;
+    }
+
     internal static class Program
     {
+        internal static volatile bool ConsoleCanceled;
+
         private static int Main(string[] args)
         {
+            Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e)
+            {
+                e.Cancel = true;
+                ConsoleCanceled = true;
+            };
             return Run(args);
         }
 
         internal static int Run(string[] args)
         {
-            string log = null, output = null, frames = null, backgroundOverride = null;
+            string log = null, output = null, frames = null, backgroundOverride = null, cancelFile = null;
             string encoder = "auto";
             double hold = 1.0, fps = 30.0, speed = 1.0;
             FrameRatio ratio = FrameRatio.Parse("1");
             bool ratioSet = false, legacy = false, fpsSet = false, legacyHints = false;
-            bool keepFrames = false, visionOverlay = false, gameTime = false;
+            bool keepFrames = false, visionOverlay = false, gameTime = false, allowLargeExport = false;
             int statsOpacity = 0;
+            ConsoleCanceled = false;
 
             try
             {
@@ -159,6 +222,8 @@ namespace Znake.Replay
                         case "--vision": visionOverlay = true; break;
                         case "--stats-background-opacity": statsOpacity = Int32.Parse(Next(args, ref index), CultureInfo.InvariantCulture); if(statsOpacity<0 || statsOpacity>100) throw new ArgumentOutOfRangeException("stats-background-opacity"); break;
                         case "--keep-frames": keepFrames = true; break;
+                        case "--cancel-file": cancelFile = Next(args, ref index); break;
+                        case "--allow-large-export": allowLargeExport = true; break;
                         default:
                             Console.Error.WriteLine("Unknown argument: " + args[index]);
                             return 2;
@@ -202,10 +267,12 @@ namespace Znake.Replay
             string backgroundPath = backgroundOverride != null
                 ? (backgroundOverride == "none" ? null : backgroundOverride)
                 : (start.Background == null ? null : Path.Combine(folder, start.Background));
+            try { output = ValidateOutputPath(log, output, backgroundPath); }
+            catch (Exception error) { Console.Error.WriteLine(error.Message); return 2; }
             if (!legacy)
-                return EncodeFrameReplay(log,start,backgroundPath,output,fps,ratio,encoder,visionOverlay,statsOpacity);
+                return EncodeFrameReplay(log,start,backgroundPath,output,fps,ratio,encoder,visionOverlay,statsOpacity,allowLargeExport,cancelFile);
             if (start.UntilExtinction && !keepFrames)
-                return EncodeExtinctionReplay(snapshots, start, backgroundPath, output, fps, speed, encoder, visionOverlay,statsOpacity);
+                return EncodeExtinctionReplay(snapshots, start, backgroundPath, output, fps, speed, encoder, visionOverlay,statsOpacity,cancelFile);
 
             List<Record> scenes = snapshots
                 .OrderBy(record => record.VisibleSeconds)
@@ -249,6 +316,8 @@ namespace Znake.Replay
                 AddFallFrames(ref scenes, ref sceneFrames, frameLimit, flashes, fps, speed, gameTime, start.InitialTick);
                 frameTimed = true;
             }
+            try
+            {
             using (Bitmap background = LoadBackground(backgroundPath, start))
             {
                 string frameRoot = frames == null ? folder : Path.GetFullPath(frames);
@@ -261,8 +330,10 @@ namespace Znake.Replay
                     " speed " + speed.ToString("0.###", CultureInfo.InvariantCulture) + "x");
                 long outlines = 0;
                 var renderClock = Stopwatch.StartNew();
+                var cancellation = new ExportCancellation(cancelFile);
                 for (int index = 0; index < scenes.Count; index++)
                 {
+                    if (index % 25 == 0) cancellation.ThrowIfCancellationRequested();
                     string path = FramePath(frames, index);
                     using (Bitmap frame = new Bitmap(background.Width, background.Height, PixelFormat.Format32bppArgb))
                     {
@@ -305,11 +376,11 @@ namespace Znake.Replay
                 string selectedCodec = SelectCodec(ffmpeg, encoder);
                 Console.WriteLine("encoding with " + selectedCodec);
                 var encodeClock = Stopwatch.StartNew();
-                int encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, selectedCodec, output);
+                int encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, selectedCodec, output, cancellation);
                 if (encodeExit != 0 && selectedCodec != "libx264")
                 {
                     Console.WriteLine("GPU encoder " + selectedCodec + " failed (exit " + encodeExit + "); falling back to libx264.");
-                    encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, "libx264", output);
+                    encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, "libx264", output, cancellation);
                 }
                 Console.WriteLine("Encode seconds: " + encodeClock.Elapsed.TotalSeconds.ToString("F3", CultureInfo.InvariantCulture));
                 if (encodeExit != 0) return encodeExit;
@@ -324,6 +395,9 @@ namespace Znake.Replay
                     catch (UnauthorizedAccessException) { }
                 }
             }
+            }
+            catch (OperationCanceledException) { Console.Error.WriteLine("Export canceled."); return 3; }
+            catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
             return 0;
         }
 
@@ -381,60 +455,131 @@ namespace Znake.Replay
         }
 
         private static int EncodeFrameReplay(string log, Record start, string backgroundPath,
-            string output, double fps, FrameRatio ratio, string encoder, bool visionOverlay, int statsOpacity)
+            string output, double fps, FrameRatio ratio, string encoder, bool visionOverlay, int statsOpacity,
+            bool allowLargeExport, string cancelFile)
         {
-            string temporary = output + "." + Guid.NewGuid().ToString("N") + ".mp4";
+            string temporary = null, temporarySidecar = null;
+            var totalClock = Stopwatch.StartNew();
             try
             {
+                output = ValidateOutputPath(log, output, backgroundPath);
+                string sidecar = output + ".render.json";
+                string suffix = Guid.NewGuid().ToString("N");
+                temporary = output + "." + suffix + ".mp4";
+                temporarySidecar = sidecar + "." + suffix + ".tmp";
+                var cancellation = new ExportCancellation(cancelFile);
+
                 // Refuse a live writer and hold the read lock across validation and streaming.
                 using (var stable = new FileStream(log,FileMode.Open,FileAccess.Read,FileShare.Read))
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     RenderProgress.Emit("validate",0,0,"",0);
                     var validationClock=Stopwatch.StartNew();
-                    Record last = FrameScenes(ReadLog(log,true),start.InitialTick).Last();
-                    Console.WriteLine("Replay validation seconds: "+validationClock.Elapsed.TotalSeconds.ToString("F3",CultureInfo.InvariantCulture));
+                    // Decode the log once. Validation, first encode and any CPU retry
+                    // share the same scene objects and therefore the same exact continuity.
+                    List<Record> scenes = FrameScenes(ReadLog(log,true,cancellation),start.InitialTick).ToList();
+                    if (scenes.Count == 0) throw new InvalidDataException("The log has no scene snapshots.");
+                    Record last = scenes[scenes.Count-1];
                     long count = ratio.FrameCount(checked(last.Tick-start.InitialTick));
+                    CheckLargeExportPolicy(count, allowLargeExport);
+                    double validationSeconds=validationClock.Elapsed.TotalSeconds;
+                    Console.WriteLine("Replay validation seconds: "+validationSeconds.ToString("F3",CultureInfo.InvariantCulture));
                     Console.WriteLine("Frame-relative replay: " + count + " frames, ticks/frame " + ratio +
                         ", " + fps.ToString("R",CultureInfo.InvariantCulture) + " FPS; final tick " + last.Tick);
-                    if (count > 100000 || fps > 120)
+                    if (count > RenderLimits.WarnExportFrameLimit || fps > 120)
                         Console.Error.WriteLine("Warning: large export; rendering may take substantial time and disk space.");
+                    cancellation.ThrowIfCancellationRequested();
                     string ffmpeg = FindFfmpeg();
                     if (ffmpeg == null) throw new InvalidOperationException("ffmpeg is required for frame-relative replay.");
                     string codec;
+                    bool fallback=false;
+                    string fallbackReason=null;
+                    double encodeSeconds=0, paintSeconds=0, readbackSeconds=0, pipeSeconds=0;
+                    long framesWritten=0;
                     using (Bitmap background = LoadBackground(backgroundPath,start))
                     {
                         RenderProgress.Emit("select",0,count,encoder,0);
                         codec = SelectCodec(ffmpeg,encoder);
-                        int exit = StreamEncode(ffmpeg,FrameScenes(ReadLog(log,true),start.InitialTick),start,
-                            background,temporary,fps,1,codec,visionOverlay,statsOpacity,ratio,count);
-                        if (exit != 0 && codec != "libx264")
+                        if (IsRequestedHardware(encoder) &&
+                            !String.Equals(codec,RequestedCodec(encoder),StringComparison.OrdinalIgnoreCase))
+                        {
+                            fallback=true;
+                            fallbackReason="probe-unavailable";
+                        }
+                        var encodeClock=Stopwatch.StartNew();
+                        StreamResult result = StreamEncode(ffmpeg,scenes,start,
+                            background,temporary,fps,1,codec,visionOverlay,statsOpacity,ratio,count,cancellation);
+                        encodeSeconds+=result.ElapsedSeconds;
+                        paintSeconds+=result.PaintSeconds;
+                        readbackSeconds+=result.ReadbackSeconds;
+                        pipeSeconds+=result.PipeSeconds;
+                        framesWritten=result.FramesWritten;
+                        if (result.ExitCode != 0 && codec != "libx264")
                         {
                             codec="libx264";
+                            fallback=true;
+                            fallbackReason=String.IsNullOrEmpty(fallbackReason) ? "encode-error" : fallbackReason+"+encode-error";
+                            Console.WriteLine("Encoder exited with " + result.ExitCode + ". Retrying with libx264.");
                             RenderProgress.Emit("retry",0,count,codec,0);
-                            exit = StreamEncode(ffmpeg,FrameScenes(ReadLog(log,true),start.InitialTick),start,
-                                background,temporary,fps,1,codec,visionOverlay,statsOpacity,ratio,count);
+                            TryDelete(temporary);
+                            result = StreamEncode(ffmpeg,scenes,start,
+                                background,temporary,fps,1,codec,visionOverlay,statsOpacity,ratio,count,cancellation);
+                            encodeSeconds+=result.ElapsedSeconds;
+                            paintSeconds+=result.PaintSeconds;
+                            readbackSeconds+=result.ReadbackSeconds;
+                            pipeSeconds+=result.PipeSeconds;
+                            framesWritten=result.FramesWritten;
                         }
-                        if (exit != 0) return exit;
-                        RenderProgress.Emit("finalize",count,count,codec,0);
+                        if (result.ExitCode != 0) return result.ExitCode;
+                        if (framesWritten != count) throw new InvalidDataException("Frame count changed during export.");
+                        RenderProgress.Emit("finalize",count,count,codec,encodeClock.ElapsedMilliseconds);
+                        var metadata = new ReplayRenderMetadata
+                        {
+                            Timeline="ticks-per-frame",
+                            Fps=fps,
+                            TicksPerFrame=ratio.ToString(),
+                            InitialTick=start.InitialTick,
+                            FinalTick=last.Tick,
+                            FrameCount=count,
+                            RequestedEncoder=encoder,
+                            ActualEncoder=codec,
+                            Renderer="gdi-cpu",
+                            Fallback=fallback,
+                            FallbackReason=fallbackReason,
+                            Mp4File=Path.GetFileName(output),
+                            ValidationSeconds=validationSeconds,
+                            EncodeSeconds=encodeSeconds,
+                            PaintSeconds=paintSeconds,
+                            ReadbackSeconds=readbackSeconds,
+                            PipeSeconds=pipeSeconds,
+                            RenderedUtc=DateTime.UtcNow.ToString("o",CultureInfo.InvariantCulture)
+                        };
+                        WriteRenderMetadata(temporarySidecar,metadata);
+                        cancellation.ThrowIfCancellationRequested();
+                        var publishClock=Stopwatch.StartNew();
+                        PublishRenderPair(temporary,temporarySidecar,output,sidecar);
+                        double publishSeconds=publishClock.Elapsed.TotalSeconds;
+                        metadata.PublishSeconds=publishSeconds;
+                        metadata.TotalSeconds=totalClock.Elapsed.TotalSeconds;
+                        try { UpdatePublicationTimings(sidecar,publishSeconds,metadata.TotalSeconds.Value); }
+                        catch (Exception updateError)
+                        {
+                            Console.Error.WriteLine("Warning: could not update publication timing metadata: "+updateError.Message);
+                        }
+                        RenderProgress.Emit("complete",count,count,codec,totalClock.ElapsedMilliseconds);
+                        Console.WriteLine("wrote " + output);
                     }
-                    if (File.Exists(output)) File.Replace(temporary,output,null); else File.Move(temporary,output);
-                    File.WriteAllText(output + ".render.json",
-                        "{\"timeline\":\"ticks-per-frame\",\"fps\":" + fps.ToString("R",CultureInfo.InvariantCulture) +
-                        ",\"ticksPerFrame\":\"" + ratio + "\",\"initialTick\":" + start.InitialTick.ToString(CultureInfo.InvariantCulture) +
-                        ",\"finalTick\":" + last.Tick.ToString(CultureInfo.InvariantCulture) +
-                        ",\"frameCount\":" + count.ToString(CultureInfo.InvariantCulture) +
-                        ",\"actualEncoder\":\"" + codec + "\"}", new UTF8Encoding(false));
-                    RenderProgress.Emit("complete",count,count,codec,0);
-                    Console.WriteLine("wrote " + output);
                 }
                 return 0;
             }
+            catch (OperationCanceledException) { Console.Error.WriteLine("Export canceled."); return 3; }
             catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            finally { TryDelete(temporary); TryDelete(temporarySidecar); }
         }
 
         private static int EncodeExtinctionReplay(IEnumerable<Record> scenes, Record start, string backgroundPath,
-            string output, double fps, double speed, string encoder, bool visionOverlay, int statsOpacity)
+            string output, double fps, double speed, string encoder, bool visionOverlay, int statsOpacity,
+            string cancelFile)
         {
             string ffmpeg = FindFfmpeg();
             if (ffmpeg == null)
@@ -443,26 +588,31 @@ namespace Znake.Replay
                 return 1;
             }
 
-            string temporary = output + "." + Guid.NewGuid().ToString("N") + ".mp4";
+            string temporary = null;
             try
             {
+                output = ValidateOutputPath(null, output, backgroundPath);
+                temporary = output + "." + Guid.NewGuid().ToString("N") + ".mp4";
+                var cancellation = new ExportCancellation(cancelFile);
+                cancellation.ThrowIfCancellationRequested();
                 using (Bitmap background = LoadBackground(backgroundPath, start))
                 {
                     string codec = SelectCodec(ffmpeg, encoder);
                     Console.WriteLine("Streaming " + start.Cast + "-snake replay with " + codec);
-                    int exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, codec, visionOverlay,statsOpacity);
-                    if (exit != 0 && codec != "libx264")
+                    StreamResult result = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, codec, visionOverlay,statsOpacity,null,0,cancellation);
+                    if (result.ExitCode != 0 && codec != "libx264")
                     {
-                        Console.WriteLine("GPU encoder exited with " + exit + ". Retrying with libx264.");
-                        exit = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, "libx264", visionOverlay,statsOpacity);
+                        Console.WriteLine("GPU encoder exited with " + result.ExitCode + ". Retrying with libx264.");
+                        TryDelete(temporary);
+                        result = StreamEncode(ffmpeg, scenes, start, background, temporary, fps, speed, "libx264", visionOverlay,statsOpacity,null,0,cancellation);
                     }
-                    if (exit != 0) return exit;
+                    if (result.ExitCode != 0) return result.ExitCode;
                 }
-                if (File.Exists(output)) File.Replace(temporary, output, null);
-                else File.Move(temporary, output);
+                PublishSingleFile(temporary, output);
                 Console.WriteLine("wrote " + output);
                 return 0;
             }
+            catch (OperationCanceledException) { Console.Error.WriteLine("Export canceled."); return 3; }
             catch (Exception error)
             {
                 Console.Error.WriteLine(error.Message);
@@ -470,12 +620,13 @@ namespace Znake.Replay
             }
             finally
             {
-                if (File.Exists(temporary)) File.Delete(temporary);
+                TryDelete(temporary);
             }
         }
 
-        private static int StreamEncode(string ffmpeg, IEnumerable<Record> scenes, Record start, Bitmap background,
-            string output, double fps, double speed, string codec, bool visionOverlay, int statsOpacity, FrameRatio ratio = null, long expectedFrames = 0)
+        private static StreamResult StreamEncode(string ffmpeg, IEnumerable<Record> scenes, Record start, Bitmap background,
+            string output, double fps, double speed, string codec, bool visionOverlay, int statsOpacity,
+            FrameRatio ratio, long expectedFrames, ExportCancellation cancellation)
         {
             string dimensions = background.Width + "x" + background.Height;
             string filter = ratio != null && !start.UntilExtinction ? " -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\"" : dimensions == "1920x1080" ? "" :
@@ -487,14 +638,28 @@ namespace Znake.Replay
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardInput = true
+                RedirectStandardInput = true,
+                RedirectStandardError = true
             };
+            var result = new StreamResult();
+            var renderClock=Stopwatch.StartNew();
             using (Process process = Process.Start(info))
             {
+                var errorText = new StringBuilder();
+                process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (errorText)
+                    {
+                        if (errorText.Length > 4096) errorText.Remove(0, errorText.Length - 4096);
+                        errorText.AppendLine(e.Data);
+                    }
+                };
+                process.BeginErrorReadLine();
                 IOException pipeError = null;
-                var renderClock=Stopwatch.StartNew();
                 long paintTicks=0, copyTicks=0, pipeTicks=0, lastReport=0;
                 long framesWritten = 0;
+                bool canceled=false;
                 if(ratio!=null) RenderProgress.Emit("frames",0,expectedFrames,codec,0);
                 try
                 {
@@ -506,6 +671,7 @@ namespace Znake.Replay
                         long outlines = 0;
                         Action<Record,long> emit = (scene, copies) =>
                         {
+                            cancellation.ThrowIfCancellationRequested();
                             if (painted != scene)
                             {
                                 long begin=Stopwatch.GetTimestamp();
@@ -520,6 +686,7 @@ namespace Znake.Replay
                             }
                             for (long copy = 0; copy < copies; copy++)
                             {
+                                cancellation.ThrowIfCancellationRequested();
                                 long begin=Stopwatch.GetTimestamp();
                                 input.Write(pixels, 0, pixels.Length);
                                 pipeTicks+=Stopwatch.GetTimestamp()-begin;
@@ -541,19 +708,56 @@ namespace Znake.Replay
                     }
                 }
                 catch (IOException error) { pipeError = error; }
+                catch (OperationCanceledException) { canceled = true; }
                 finally
                 {
-                    if(ratio!=null && framesWritten==expectedFrames)
-                        RenderProgress.Emit("finalize",framesWritten,expectedFrames,codec,renderClock.ElapsedMilliseconds);
-                    process.WaitForExit();
+                    if (!canceled && cancellation.IsCancellationRequested) canceled = true;
+                    if (!canceled) canceled = !WaitForEncoderExit(process,cancellation);
+                    if (canceled)
+                    {
+                        TryKill(process);
+                        try { process.WaitForExit(5000); } catch (Exception) { }
+                    }
+                    else process.WaitForExit();
                 }
+                result.FramesWritten=framesWritten;
+                result.ElapsedSeconds=renderClock.Elapsed.TotalSeconds;
+                result.PaintSeconds=(double)paintTicks/Stopwatch.Frequency;
+                result.ReadbackSeconds=(double)copyTicks/Stopwatch.Frequency;
+                result.PipeSeconds=(double)pipeTicks/Stopwatch.Frequency;
                 Console.WriteLine(String.Format(CultureInfo.InvariantCulture,
                     "Replay timing seconds: total={0:F3} paint={1:F3} readback={2:F3} pipe={3:F3} frames={4} codec={5}",
-                    renderClock.Elapsed.TotalSeconds,(double)paintTicks/Stopwatch.Frequency,
-                    (double)copyTicks/Stopwatch.Frequency,(double)pipeTicks/Stopwatch.Frequency,framesWritten,codec));
-                if (pipeError != null && process.ExitCode == 0) throw pipeError;
-                return process.ExitCode;
+                    result.ElapsedSeconds,result.PaintSeconds,result.ReadbackSeconds,result.PipeSeconds,framesWritten,codec));
+                if (canceled) throw new OperationCanceledException("Export canceled.");
+                try { result.ExitCode=process.ExitCode; } catch (InvalidOperationException) { result.ExitCode=1; }
+                if (pipeError != null && result.ExitCode == 0) throw pipeError;
+                if (result.ExitCode != 0)
+                {
+                    string detail;
+                    lock (errorText) detail=errorText.ToString().Trim();
+                    if (!String.IsNullOrEmpty(detail)) Console.Error.WriteLine(detail);
+                }
+                return result;
             }
+        }
+
+        private static bool WaitForEncoderExit(Process process, ExportCancellation cancellation)
+        {
+            while (!process.WaitForExit(200))
+            {
+                // The caller's cancellation check happens between frames; while the
+                // encoder drains, poll the same flag so a cancel cannot hang here.
+                if (cancellation != null && cancellation.IsCancellationRequested) return false;
+            }
+            return true;
+        }
+
+        private static void TryKill(Process process)
+        {
+            try { if (!process.HasExited) process.Kill(); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+            catch (NotSupportedException) { }
         }
 
         private static void StreamTimeline(IEnumerable<Record> scenes, double fps, double speed,
@@ -709,23 +913,26 @@ namespace Znake.Replay
             return "libx264";
         }
 
+        internal static bool IsRequestedHardware(string requested)
+        {
+            return requested == "nvenc" || requested == "amf" || requested == "qsv";
+        }
+
+        internal static string RequestedCodec(string requested)
+        {
+            if (requested == "nvenc") return "h264_nvenc";
+            if (requested == "amf") return "h264_amf";
+            if (requested == "qsv") return "h264_qsv";
+            return null;
+        }
+
         private static string QueryEncoders(string ffmpeg)
         {
             try
             {
-                var info = new ProcessStartInfo(ffmpeg, "-hide_banner -encoders")
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
-                using (Process proc = Process.Start(info))
-                {
-                    string text = proc.StandardOutput.ReadToEnd();
-                    proc.WaitForExit(3000);
-                    return text ?? "";
-                }
+                string stdout, stderr;
+                RunProcessBounded(ffmpeg, "-hide_banner -encoders", 3000, out stdout, out stderr);
+                return stdout ?? "";
             }
             catch (Exception) { return ""; }
         }
@@ -734,31 +941,50 @@ namespace Znake.Replay
         {
             try
             {
-                var info = new ProcessStartInfo(ffmpeg,
+                string stdout, stderr;
+                return RunProcessBounded(ffmpeg,
                     "-hide_banner -y -f lavfi -i color=c=black:s=128x128:d=0.08 -frames:v 1 -pix_fmt yuv420p -c:v " +
-                    codec + " -f null -")
-                {
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
-                using (Process proc = Process.Start(info))
-                {
-                    proc.StandardError.ReadToEnd();
-                    if (!proc.WaitForExit(5000))
-                    {
-                        try { proc.Kill(); } catch (Exception) { }
-                        return false;
-                    }
-                    return proc.ExitCode == 0;
-                }
+                    codec + " -f null -", 5000, out stdout, out stderr) == 0;
             }
             catch (Exception) { return false; }
         }
 
-        private static int RunFfmpegEncode(string ffmpeg, string list, double fps, long frameLimit, string codec, string output)
+        // Drain stdout and stderr concurrently before waiting so a chatty child
+        // cannot fill a pipe buffer and deadlock the probe.
+        private static int RunProcessBounded(string executable, string arguments, int timeoutMilliseconds,
+            out string stdout, out string stderr)
         {
+            stdout = "";
+            stderr = "";
+            var info = new ProcessStartInfo(executable, arguments)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using (Process process = Process.Start(info))
+            {
+                Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
+                Task<string> errorTask = process.StandardError.ReadToEndAsync();
+                bool exited = process.WaitForExit(timeoutMilliseconds);
+                if (!exited)
+                {
+                    TryKill(process);
+                    try { process.WaitForExit(1000); } catch (Exception) { }
+                }
+                try { Task.WaitAll(new[] { outputTask, errorTask }, 2000); }
+                catch (AggregateException) { }
+                if (outputTask.Status == TaskStatus.RanToCompletion) stdout = outputTask.Result;
+                if (errorTask.Status == TaskStatus.RanToCompletion) stderr = errorTask.Result;
+                return exited ? process.ExitCode : -1;
+            }
+        }
+
+        private static int RunFfmpegEncode(string ffmpeg, string list, double fps, long frameLimit, string codec,
+            string output, ExportCancellation cancellation)
+        {
+            if (cancellation != null) cancellation.ThrowIfCancellationRequested();
             string encoderArgs = String.Join(" ", BuildEncoderArgs(codec));
             string limitArgs = frameLimit > 0 ? " -frames:v " + frameLimit.ToString(CultureInfo.InvariantCulture) : "";
             string arguments = "-y -f concat -safe 0 -i \"" + list + "\" -vf \"" + FormatFilter(fps) +
@@ -766,11 +992,38 @@ namespace Znake.Replay
             var info = new ProcessStartInfo(ffmpeg, arguments)
             {
                 UseShellExecute = false,
+                RedirectStandardError = true,
                 CreateNoWindow = true
             };
             using (Process process = Process.Start(info))
             {
+                var errorText = new StringBuilder();
+                process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (errorText)
+                    {
+                        if (errorText.Length > 4096) errorText.Remove(0, errorText.Length - 4096);
+                        errorText.AppendLine(e.Data);
+                    }
+                };
+                process.BeginErrorReadLine();
+                while (!process.WaitForExit(200))
+                {
+                    if (cancellation != null && cancellation.IsCancellationRequested)
+                    {
+                        TryKill(process);
+                        try { process.WaitForExit(5000); } catch (Exception) { }
+                        throw new OperationCanceledException("Export canceled.");
+                    }
+                }
                 process.WaitForExit();
+                if (process.ExitCode != 0)
+                {
+                    string detail;
+                    lock (errorText) detail = errorText.ToString().Trim();
+                    if (!String.IsNullOrEmpty(detail)) Console.Error.WriteLine(detail);
+                }
                 return process.ExitCode;
             }
         }
@@ -781,11 +1034,13 @@ namespace Znake.Replay
             return args[++index];
         }
 
-        internal static IEnumerable<Record> ReadLog(string path, bool strict = false)
+        internal static IEnumerable<Record> ReadLog(string path, bool strict = false, ExportCancellation cancellation = null)
         {
             var serializer = new DataContractJsonSerializer(typeof(Record));
+            int seen = 0;
             foreach (string line in ReplayLogBlock.ReadLines(path))
             {
+                    if ((++seen & 63) == 0 && cancellation != null) cancellation.ThrowIfCancellationRequested();
                     if (String.IsNullOrWhiteSpace(line)) continue;
                     Record record;
                     try
@@ -1014,6 +1269,201 @@ namespace Znake.Replay
                 color.R + (int)((255 - color.R) * amount),
                 color.G + (int)((255 - color.G) * amount),
                 color.B + (int)((255 - color.B) * amount));
+        }
+
+        private static readonly string[] ReservedRunFiles = new[]
+        {
+            "show.log.jsonl", "world.json", "world.previous.json", "world.lock",
+            "progress.json", "render.json", "series.jsonl", "status.log",
+            "run-info.txt", "show.first-frame.png", "replay.ps1", "run.ps1", "status.ps1",
+            "background.png", "stop.signal"
+        };
+
+        internal static string ValidateOutputPath(string logPath, string outputPath, string backgroundPath)
+        {
+            if (String.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("An output path is required.");
+            string outputFull;
+            try { outputFull = Path.GetFullPath(outputPath); }
+            catch (Exception error) { throw new ArgumentException("Invalid output path: " + error.Message, error); }
+            if (Directory.Exists(outputFull))
+                throw new InvalidDataException("The output path is a directory: " + outputFull);
+            string parent = Path.GetDirectoryName(outputFull);
+            if (String.IsNullOrEmpty(parent) || !Directory.Exists(parent))
+                throw new InvalidDataException("The output directory does not exist: " + parent);
+            if (outputFull.EndsWith(".render.json", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The output path cannot be a render metadata file: " + outputFull);
+
+            string outputKey = PathKey(outputFull);
+            if (!String.IsNullOrWhiteSpace(logPath))
+            {
+                string logFull = Path.GetFullPath(logPath);
+                if (outputKey == PathKey(logFull))
+                    throw new InvalidDataException("The output path cannot be the recording log: " + outputFull);
+                string folder = Path.GetDirectoryName(logFull);
+                foreach (string reserved in ReservedRunFiles)
+                {
+                    if (outputKey == PathKey(Path.Combine(folder, reserved)))
+                        throw new InvalidDataException("The output path is reserved by the run recording: " + outputFull);
+                    if (PathKey(outputFull + ".render.json") == PathKey(Path.Combine(folder, reserved)))
+                        throw new InvalidDataException("The render metadata path is reserved by the run recording: " + outputFull);
+                }
+            }
+            if (!String.IsNullOrWhiteSpace(backgroundPath))
+            {
+                string backgroundFull = Path.GetFullPath(backgroundPath);
+                if (outputKey == PathKey(backgroundFull))
+                    throw new InvalidDataException("The output path cannot be the replay background: " + outputFull);
+                if (PathKey(outputFull + ".render.json") == PathKey(backgroundFull))
+                    throw new InvalidDataException("The render metadata path cannot be the replay background: " + backgroundFull);
+            }
+            return outputFull;
+        }
+
+        // Lexical canonicalization catches relative, case and trailing-dot aliases.
+        private static string PathKey(string path)
+        {
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full) ?? "";
+            string[] parts = full.Substring(root.Length).Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries);
+            for (int index = 0; index < parts.Length; index++)
+                parts[index] = parts[index].TrimEnd('.', ' ');
+            return (root + String.Join(Path.DirectorySeparatorChar.ToString(), parts)).ToUpperInvariant();
+        }
+
+        internal static void CheckLargeExportPolicy(long frameCount, bool allowLargeExport)
+        {
+            if (frameCount < 0) throw new InvalidDataException("Export frame count is invalid.");
+            if (frameCount > RenderLimits.LargeExportFrameLimit && !allowLargeExport)
+                throw new InvalidDataException("This export has " + frameCount.ToString(CultureInfo.InvariantCulture) +
+                    " frames, above the " + RenderLimits.LargeExportFrameLimit.ToString(CultureInfo.InvariantCulture) +
+                    "-frame safety limit. Re-run with --allow-large-export after confirming the time and disk space.");
+        }
+
+        internal static void WriteRenderMetadata(string path, ReplayRenderMetadata metadata)
+        {
+            var serializer = new DataContractJsonSerializer(typeof(ReplayRenderMetadata));
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                serializer.WriteObject(stream, metadata);
+        }
+
+        internal static ReplayRenderMetadata TryReadRenderMetadata(string path)
+        {
+            try
+            {
+                if (String.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                var serializer = new DataContractJsonSerializer(typeof(ReplayRenderMetadata));
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    return serializer.ReadObject(stream) as ReplayRenderMetadata;
+            }
+            catch (Exception) { return null; }
+        }
+
+        private static void UpdatePublicationTimings(string sidecar, double publishSeconds, double totalSeconds)
+        {
+            ReplayRenderMetadata metadata = TryReadRenderMetadata(sidecar);
+            if (metadata == null) throw new InvalidDataException("Render metadata could not be read for timing update.");
+            metadata.PublishSeconds = publishSeconds;
+            metadata.TotalSeconds = totalSeconds;
+            string temporary = sidecar + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                WriteRenderMetadata(temporary, metadata);
+                if (File.Exists(sidecar)) File.Replace(temporary, sidecar, null);
+                else File.Move(temporary, sidecar);
+            }
+            finally { TryDelete(temporary); }
+        }
+
+        internal static void PublishSingleFile(string temporary, string output)
+        {
+            if (File.Exists(output)) File.Replace(temporary, output, null);
+            else File.Move(temporary, output);
+        }
+
+        // Publish the MP4 and its metadata as one recoverable pair. If metadata
+        // publication fails, the previous MP4 is restored and the previous
+        // metadata is left untouched.
+        internal static void PublishRenderPair(string temporaryMp4, string temporarySidecar, string output, string sidecar)
+        {
+            string backupMp4 = null, backupSidecar = null;
+            bool mp4Published = false, sidecarPublished = false;
+            string suffix = Guid.NewGuid().ToString("N");
+            try
+            {
+                if (File.Exists(output))
+                {
+                    backupMp4 = output + "." + suffix + ".bak";
+                    File.Replace(temporaryMp4, output, backupMp4);
+                }
+                else
+                {
+                    File.Move(temporaryMp4, output);
+                }
+                mp4Published = true;
+
+                if (File.Exists(sidecar))
+                {
+                    backupSidecar = sidecar + "." + suffix + ".bak";
+                    File.Replace(temporarySidecar, sidecar, backupSidecar);
+                }
+                else
+                {
+                    File.Move(temporarySidecar, sidecar);
+                }
+                sidecarPublished = true;
+
+                if (backupMp4 != null) { TryDelete(backupMp4); backupMp4 = null; }
+                if (backupSidecar != null) { TryDelete(backupSidecar); backupSidecar = null; }
+            }
+            catch (Exception publishError)
+            {
+                Exception rollbackError = null;
+                try
+                {
+                    if (sidecarPublished)
+                    {
+                        if (backupSidecar != null && File.Exists(backupSidecar))
+                            File.Replace(backupSidecar, sidecar, null);
+                        else if (File.Exists(sidecar))
+                            File.Delete(sidecar);
+                        backupSidecar = null;
+                    }
+                    else if (backupSidecar != null && File.Exists(backupSidecar))
+                    {
+                        TryDelete(backupSidecar);
+                        backupSidecar = null;
+                    }
+                    if (mp4Published)
+                    {
+                        if (backupMp4 != null && File.Exists(backupMp4))
+                            File.Replace(backupMp4, output, null);
+                        else if (File.Exists(output))
+                            File.Delete(output);
+                        backupMp4 = null;
+                    }
+                    else if (backupMp4 != null && File.Exists(backupMp4))
+                    {
+                        TryDelete(backupMp4);
+                        backupMp4 = null;
+                    }
+                }
+                catch (Exception error) { rollbackError = error; }
+                if (rollbackError != null)
+                    throw new IOException("Could not publish the render pair and could not restore the previous pair. Backups: " +
+                        (backupMp4 ?? "none") + ", " + (backupSidecar ?? "none"),
+                        new AggregateException(publishError, rollbackError));
+                throw;
+            }
+        }
+
+        private static void TryDelete(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return;
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         internal static string FindFfmpeg()

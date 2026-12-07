@@ -18,6 +18,20 @@ namespace Znake.ControlPanel
         [DataMember(Name = "visionOverlay")] public bool VisionOverlay;
         [DataMember(Name = "statsBackgroundOpacity")] public int StatsBackgroundOpacity;
         [DataMember(Name = "encoder")] public string Encoder;
+        [DataMember(Name = "requestedEncoder", EmitDefaultValue = false)] public string RequestedEncoder;
+        [DataMember(Name = "renderer", EmitDefaultValue = false)] public string Renderer;
+        [DataMember(Name = "fallback", EmitDefaultValue = false)] public bool Fallback;
+        [DataMember(Name = "fallbackReason", EmitDefaultValue = false)] public string FallbackReason;
+        [DataMember(Name = "frameCount", EmitDefaultValue = false)] public long FrameCount;
+        [DataMember(Name = "initialTick", EmitDefaultValue = false)] public long InitialTick;
+        [DataMember(Name = "finalTick", EmitDefaultValue = false)] public long FinalTick;
+        [DataMember(Name = "validationSeconds", EmitDefaultValue = false)] public double? ValidationSeconds;
+        [DataMember(Name = "encodeSeconds", EmitDefaultValue = false)] public double? EncodeSeconds;
+        [DataMember(Name = "paintSeconds", EmitDefaultValue = false)] public double? PaintSeconds;
+        [DataMember(Name = "readbackSeconds", EmitDefaultValue = false)] public double? ReadbackSeconds;
+        [DataMember(Name = "pipeSeconds", EmitDefaultValue = false)] public double? PipeSeconds;
+        [DataMember(Name = "publishSeconds", EmitDefaultValue = false)] public double? PublishSeconds;
+        [DataMember(Name = "totalSeconds", EmitDefaultValue = false)] public double? TotalSeconds;
         [DataMember(Name = "mp4File")] public string Mp4File;
         [DataMember(Name = "renderedUtc")] public string RenderedUtc;
     }

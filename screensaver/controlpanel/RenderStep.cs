@@ -33,6 +33,7 @@ namespace Znake.ControlPanel
         private readonly Button   btnBrowseMp4 = new Button { Text = "...", Width = 28 };
         private readonly Button   btnRender  = new Button { Text = "▶ Render", Tag = "accent" };
         private readonly Button   btnPlay    = new Button { Text = "▶ Play" };
+        private readonly Button   btnCancel  = new Button { Text = "Cancel render", Enabled = false };
         private readonly Label    lblStatus  = new Label  { AutoSize = true };
         private readonly ProgressBar renderProgressBar = new ProgressBar { Minimum=0, Maximum=1000, Height=18 };
         private readonly Label renderProgressText = new Label { AutoSize=true, Text="0.0%" };
@@ -41,6 +42,11 @@ namespace Znake.ControlPanel
         private RenderProgress latestProgress;
         private string latestError;
         private readonly Stopwatch exportClock = new Stopwatch();
+        private Process renderProcess;
+        private RenderJob renderJob;
+        private string renderCancelFile;
+        private bool cancelRequested;
+        private bool suppressCompletion;
 
         public event EventHandler RenderComplete;
         internal event EventHandler HistorySourceChosen;
@@ -128,21 +134,37 @@ namespace Znake.ControlPanel
             double fps; FrameRatio ratio;
             if (!TryReadTimeline(out fps,out ratio)) { lblStatus.Text = "Enter a positive finite FPS and ticks/frame (e.g. 1/60)."; return; }
             string ticksPerFrame = ratio.ToString();
+            bool allowLargeExport = false;
             try
             {
                 var start = new LogTail(logPath).ReadStart();
+                string backgroundPath = start != null && !String.IsNullOrEmpty(start.Background)
+                    ? Path.Combine(sourceFolder, start.Background) : null;
+                // Select, normalize and validate the destination once on the panel
+                // side. ShowReplay repeats the same check under its log lock.
+                mp4 = Znake.Replay.Program.ValidateOutputPath(logPath, mp4, backgroundPath);
                 var progress = JsonFiles.Read<Znake.Headless.ProgressRecord>(Path.Combine(sourceFolder,"progress.json"),false);
-                long frames = start != null && progress != null ? ratio.FrameCount(Math.Max(0,progress.Tick-start.InitialTick)) : 0;
-                if (frames > 100000 || fps > 120 || ratio.Value < 0.1)
-                    if (MessageBox.Show("This export may require substantial time and disk space (estimated frames: " + frames + "). Continue?", "Large export", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                long frames = start != null && progress != null
+                    ? ratio.FrameCount(Math.Max(0,progress.Tick-start.InitialTick)) : -1;
+                bool large = frames < 0 || frames > RenderLimits.WarnExportFrameLimit || fps > 120 || ratio.Value < 0.1;
+                if (large)
+                {
+                    string detail = frames < 0
+                        ? "The final frame count is not available from the run metadata."
+                        : "Estimated frames: " + frames.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".";
+                    if (MessageBox.Show(this, detail + " This export may require substantial time and disk space. Continue?",
+                        "Large export", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                    allowLargeExport = true;
+                }
             }
-            catch (Exception ex) { lblStatus.Text = ex.Message; return; }
+            catch (Exception ex) { lblStatus.Text = "Invalid export destination: " + ex.Message; return; }
+
             bool vision  = chkVision.Checked;
             string enc   = cmbEncoder.SelectedItem != null ? cmbEncoder.SelectedItem.ToString() : "auto";
-
             string replay = settings.ResolveReplayExe();
             int opacity = statsBackground.Checked ? statsOpacity.Value : 0;
-            string args = BuildReplayArgs(logPath, mp4, fps, ticksPerFrame, enc, vision, opacity);
+            string cancelFile = Path.Combine(Path.GetTempPath(), "znake-render-" + Guid.NewGuid().ToString("N") + ".cancel");
+            string args = BuildReplayArgs(logPath, mp4, fps, ticksPerFrame, enc, vision, opacity, allowLargeExport, cancelFile);
 
             var psi = new ProcessStartInfo(replay, args)
             {
@@ -160,11 +182,18 @@ namespace Znake.ControlPanel
             exportClock.Restart();
             renderProgressTimer.Start();
             IsRendering = true;
+            cancelRequested = false;
+            suppressCompletion = false;
+            renderCancelFile = cancelFile;
             runList.Enabled=false;
             btnRender.Enabled = false;
             btnPlay.Enabled   = false;
+            btnCancel.Enabled = true;
 
+            RenderJob job = RenderJob.Create();
+            renderJob = job;
             var proc = new Process { StartInfo = psi };
+            renderProcess = proc;
             proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
                 RenderProgress parsed;
@@ -180,6 +209,9 @@ namespace Znake.ControlPanel
             try
             {
                 proc.Start();
+                // Own the whole tree (ShowReplay plus FFmpeg). Closing the job
+                // terminates anything that outlives the panel.
+                if (job != null) job.TryAssign(proc);
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -203,6 +235,10 @@ namespace Znake.ControlPanel
             catch (Exception ex)
             {
                 proc.Dispose();
+                renderProcess = null;
+                renderJob = null;
+                if (job != null) job.Dispose();
+                CleanupCancelFile();
                 renderProgressTimer.Stop();
                 exportClock.Stop();
                 renderProgressBar.Style=ProgressBarStyle.Blocks;
@@ -210,8 +246,88 @@ namespace Znake.ControlPanel
                 IsRendering = false;
                 runList.Enabled=true;
                 btnRender.Enabled = true;
+                btnCancel.Enabled = false;
                 lblStatus.Text = "Error: " + ex.Message;
             }
+        }
+
+        internal void CancelRender()
+        {
+            if (!IsRendering) return;
+            cancelRequested = true;
+            btnCancel.Enabled = false;
+            renderProgressText.Text = "Canceling…";
+            lblStatus.Text = "Canceling render…";
+            try
+            {
+                if (!String.IsNullOrEmpty(renderCancelFile))
+                    File.WriteAllText(renderCancelFile, "cancel");
+            }
+            catch (Exception ex) { lock(progressLock) latestError = "Could not signal cancellation: " + ex.Message; }
+
+            Process process = renderProcess;
+            RenderJob job = renderJob;
+            if (process != null && job != null)
+            {
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        // Give the replay a chance to remove its staged MP4 and
+                        // preserve the previous pair, then bound a stuck encoder.
+                        if (!process.WaitForExit(10000)) job.TryTerminate();
+                    }
+                    catch (Exception) { }
+                });
+            }
+        }
+
+        internal bool CancelAndWaitForExit(int timeoutMilliseconds)
+        {
+            if (!IsRendering) return true;
+            suppressCompletion = true;
+            CancelRender();
+            Process process = renderProcess;
+            RenderJob job = renderJob;
+            bool exited = process == null || WaitForProcess(process, timeoutMilliseconds);
+            if (!exited && job != null) { job.TryTerminate(); exited = WaitForProcess(process, 5000); }
+            if (!exited && process != null)
+            {
+                try { if (!process.HasExited) process.Kill(); } catch (Exception) { }
+                exited = WaitForProcess(process, 2000);
+            }
+            if (!exited)
+            {
+                suppressCompletion = false;
+                return false;
+            }
+            IsRendering = false;
+            cancelRequested = false;
+            btnCancel.Enabled = false;
+            renderProgressTimer.Stop();
+            exportClock.Stop();
+            renderJob = null;
+            if (job != null) job.Dispose();
+            renderProcess = null;
+            CleanupCancelFile();
+            return true;
+        }
+
+        private static bool WaitForProcess(Process process, int milliseconds)
+        {
+            try { return process.WaitForExit(Math.Max(0, milliseconds)); }
+            catch (InvalidOperationException) { return true; }
+            catch (SystemException) { return true; }
+        }
+
+        private void CleanupCancelFile()
+        {
+            string path = renderCancelFile;
+            renderCancelFile = null;
+            if (String.IsNullOrEmpty(path)) return;
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         private void RefreshRenderProgress()
@@ -249,6 +365,16 @@ namespace Znake.ControlPanel
             IsRendering = false;
             runList.Enabled=true;
             btnRender.Enabled = true;
+            btnCancel.Enabled = false;
+            bool wasCanceled = cancelRequested;
+            cancelRequested = false;
+            RenderJob finishedJob = renderJob;
+            renderJob = null;
+            renderProcess = null;
+            CleanupCancelFile();
+            if (finishedJob != null) finishedJob.Dispose();
+            if (suppressCompletion) { suppressCompletion = false; return; }
+
             if (exitCode == 0 && File.Exists(mp4))
             {
                 renderProgressBar.Value=1000;
@@ -256,16 +382,41 @@ namespace Znake.ControlPanel
                 lblStatus.Text = "Render complete: " + mp4;
                 btnPlay.Enabled = true;
 
-                // write render.json and update history
+                Znake.Replay.ReplayRenderMetadata metadata =
+                    Znake.Replay.Program.TryReadRenderMetadata(mp4 + ".render.json");
+                if (metadata == null) lblStatus.Text += " (render metadata sidecar missing)";
+
+                // Prefer the replay executable's published provenance. The
+                // progress stream reports submitted frames only, not encode
+                // completion or the fallback that actually ran.
+                string actualEncoder = metadata != null && !String.IsNullOrEmpty(metadata.ActualEncoder)
+                    ? metadata.ActualEncoder
+                    : (latestProgress!=null && latestProgress.Phase=="complete" ? latestProgress.Codec : enc);
                 var sidecar = new RenderSidecar
                 {
                     Fps           = fps,
                     TicksPerFrame = ticksPerFrame,
                     VisionOverlay = vision,
                     StatsBackgroundOpacity = opacity,
-                    Encoder       = latestProgress!=null && latestProgress.Phase=="complete" ? latestProgress.Codec : enc,
-                    Mp4File       = mp4,
-                    RenderedUtc   = DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture)
+                    Encoder       = actualEncoder,
+                    RequestedEncoder = metadata != null && !String.IsNullOrEmpty(metadata.RequestedEncoder) ? metadata.RequestedEncoder : enc,
+                    Renderer      = metadata == null ? null : metadata.Renderer,
+                    Fallback      = metadata != null && metadata.Fallback,
+                    FallbackReason = metadata == null ? null : metadata.FallbackReason,
+                    FrameCount    = metadata == null ? 0 : metadata.FrameCount,
+                    InitialTick   = metadata == null ? 0 : metadata.InitialTick,
+                    FinalTick     = metadata == null ? 0 : metadata.FinalTick,
+                    ValidationSeconds = metadata == null ? (double?)null : metadata.ValidationSeconds,
+                    EncodeSeconds = metadata == null ? (double?)null : metadata.EncodeSeconds,
+                    PaintSeconds  = metadata == null ? (double?)null : metadata.PaintSeconds,
+                    ReadbackSeconds = metadata == null ? (double?)null : metadata.ReadbackSeconds,
+                    PipeSeconds   = metadata == null ? (double?)null : metadata.PipeSeconds,
+                    PublishSeconds = metadata == null ? null : metadata.PublishSeconds,
+                    TotalSeconds  = metadata == null ? null : metadata.TotalSeconds,
+                    Mp4File       = PathForHistory(sourceFolder, mp4),
+                    RenderedUtc   = metadata != null && !String.IsNullOrEmpty(metadata.RenderedUtc)
+                        ? metadata.RenderedUtc
+                        : DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture)
                 };
                 if (!String.IsNullOrEmpty(sourceFolder))
                     history.RecordRender(sourceFolder, sidecar);
@@ -281,13 +432,34 @@ namespace Znake.ControlPanel
                 if(HistoryView.Visible) RefreshHistory();
                 if (RenderComplete != null) RenderComplete(this, EventArgs.Empty);
             }
+            else if (wasCanceled || exitCode == 3)
+            {
+                renderProgressText.Text="Render canceled";
+                lblStatus.Text = "Render canceled. Any previously published MP4 was preserved.";
+                btnPlay.Enabled = File.Exists(txtMp4.Text.Trim());
+            }
             else
             {
                 renderProgressText.Text="Render failed";
                 string error;
                 lock(progressLock) error=latestError;
                 lblStatus.Text = "Render failed (exit " + exitCode + "). " + (error??"See recording and encoder settings.");
+                btnPlay.Enabled = File.Exists(txtMp4.Text.Trim());
             }
+        }
+
+        // Store a run-relative movie name when it lives in the run folder and an
+        // absolute path otherwise, so History stays correct for either choice.
+        private static string PathForHistory(string folder, string mp4)
+        {
+            if (String.IsNullOrEmpty(folder)) return Path.GetFullPath(mp4);
+            string folderFull = Path.GetFullPath(folder);
+            if (!folderFull.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+                folderFull += Path.DirectorySeparatorChar;
+            string mp4Full = Path.GetFullPath(mp4);
+            return mp4Full.StartsWith(folderFull, StringComparison.OrdinalIgnoreCase)
+                ? mp4Full.Substring(folderFull.Length)
+                : mp4Full;
         }
 
         private void PlayMp4()
@@ -319,7 +491,7 @@ namespace Znake.ControlPanel
         }
 
         internal static string BuildReplayArgs(string logPath, string mp4, double fps, string ticksPerFrame,
-            string encoder, bool vision, int statsOpacity = 0)
+            string encoder, bool vision, int statsOpacity = 0, bool allowLargeExport = false, string cancelFile = null)
         {
             string args = "--log \"" + logPath + "\""
                 + " --out \"" + mp4 + "\""
@@ -328,6 +500,8 @@ namespace Znake.ControlPanel
                 + " --encoder " + encoder;
             if (vision) args += " --vision";
             if(statsOpacity>0)args += " --stats-background-opacity " + statsOpacity.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (allowLargeExport) args += " --allow-large-export";
+            if (!String.IsNullOrEmpty(cancelFile)) args += " --cancel-file \"" + cancelFile + "\"";
             return args;
         }
 
@@ -416,6 +590,7 @@ namespace Znake.ControlPanel
             var btnRow = new FlowLayoutPanel { AutoSize = true };
             btnRow.Controls.Add(btnRender);
             btnRow.Controls.Add(btnPlay);
+            btnRow.Controls.Add(btnCancel);
             layout.Controls.Add(new Label(), 0, row);
             layout.Controls.Add(btnRow, 1, row);
             row++;
@@ -427,7 +602,7 @@ namespace Znake.ControlPanel
             PanelLayout.Pair(layout,row++,0,"Rendering:","timing",renderProgressText,true);
             layout.SizeChanged+=delegate {renderProgressText.MaximumSize=new Size(Math.Max(70,layout.Width-120),0);};
             renderProgressTimer.Tick+=delegate {RefreshRenderProgress();};
-            Disposed+=delegate {renderProgressTimer.Dispose();};
+            btnCancel.Click += delegate { CancelRender(); };
 
             var left=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=3 };
             left.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -470,6 +645,20 @@ namespace Znake.ControlPanel
             };
             btnRender.Click += delegate(object s, EventArgs e) { StartRender(); };
             btnPlay.Click   += delegate(object s, EventArgs e) { PlayMp4(); };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (IsRendering) CancelAndWaitForExit(5000);
+                renderProgressTimer.Dispose();
+                RenderJob job = renderJob;
+                renderJob = null;
+                if (job != null) job.Dispose();
+                CleanupCancelFile();
+            }
+            base.Dispose(disposing);
         }
 
         private static void AddRow(TableLayoutPanel layout, int row, string labelText, Control control)

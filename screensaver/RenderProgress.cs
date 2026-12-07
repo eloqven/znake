@@ -48,4 +48,12 @@ namespace Znake
                 (double?)(Total-Done)/FramesPerSecond : null; }
         }
     }
+
+    // Shared export policy. The replay executable enforces the hard limit; the
+    // panel uses the warning threshold to ask before launching a large export.
+    internal static class RenderLimits
+    {
+        internal const long WarnExportFrameLimit = 100000;
+        internal const long LargeExportFrameLimit = 1000000;
+    }
 }

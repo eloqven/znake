@@ -247,18 +247,25 @@ namespace Znake.ControlPanel
             bool closeAfterRun = false;
             FormClosing += delegate(object s, FormClosingEventArgs e)
             {
+                bool shutdown = e.CloseReason == CloseReason.WindowsShutDown;
                 if (runStep.Machine.State == RunStepState.Running)
                 {
                     runStep.RequestStop();
-                    if (e.CloseReason != CloseReason.WindowsShutDown)
+                    if (!shutdown)
                     {
                         e.Cancel = true;
                         closeAfterRun = true;
                         return;
                     }
                 }
-                if (!screensaverStep.TryCloseInteractive(e.CloseReason) && e.CloseReason != CloseReason.WindowsShutDown)
+                if (!screensaverStep.TryCloseInteractive(e.CloseReason) && !shutdown)
                 { e.Cancel=true; MessageBox.Show(this,"Could not save the interactive screensaver world.","Save failed"); return; }
+                if (!renderStep.CancelAndWaitForExit(shutdown ? 2000 : 15000) && !shutdown)
+                {
+                    e.Cancel = true;
+                    MessageBox.Show(this,"The render process could not be stopped before closing.","Render in progress");
+                    return;
+                }
                 if (!restarting) PersistSettings();
                 CleanupNotifyIcon();
             };
@@ -294,6 +301,21 @@ namespace Znake.ControlPanel
             if (latest == null)
             {
                 btnRestart.Hide();
+                return;
+            }
+
+            // Settle every close prerequisite before starting a replacement, so
+            // a vetoed save or a stuck render cannot leave two panels alive.
+            if (!screensaverStep.TryCloseInteractive())
+            {
+                MessageBox.Show(this, "Could not save the interactive screensaver world.", "Save failed",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (!renderStep.CancelAndWaitForExit(15000))
+            {
+                MessageBox.Show(this, "The render process could not be stopped.", "Restart canceled",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 

@@ -37,6 +37,7 @@ namespace Znake.Tests
                 RenderHistoryTests.Run();
                 ReplayExportTests.Run();
                 GridRendererTests.Run();
+                EeLevelTests.Run();
                 Console.WriteLine("PASS {0} deterministic screensaver checks", tests);
                 return 0;
             }

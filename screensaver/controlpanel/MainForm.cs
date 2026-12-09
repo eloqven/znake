@@ -34,6 +34,8 @@ namespace Znake.ControlPanel
         private readonly Button btnHistory = new Button { Text = "4 · History", AutoSize = true };
         private readonly Button btnScreensaver = new Button { Text = "5 · Screensaver", AutoSize = true };
         private readonly Button btnSettings = new Button { Text = "Settings" };
+        private readonly CrazyWildTile btnEe = new CrazyWildTile();
+        private readonly EeKeySequence eeSequence = new EeKeySequence();
         private readonly Button btnTheme      = new Button { Text = "☀ Light"  };
         private readonly Button btnRestart    = new Button { Text = "Restart to update", AutoSize = true, Visible = false, Tag = "accent" };
         private readonly Timer updateTimer = new Timer { Interval = 1500 };
@@ -185,6 +187,8 @@ namespace Znake.ControlPanel
                 btn.FlatStyle = FlatStyle.Flat;
                 flow.Controls.Add(btn);
             }
+            btnEe.Height = 28;
+            flow.Controls.Add(btnEe);
             flow.Controls.Add(new Panel { Width = 8 }); // spacer
             btnTheme.Height = 28;
             btnTheme.FlatStyle = FlatStyle.Flat;
@@ -207,6 +211,7 @@ namespace Znake.ControlPanel
             btnHistory.Click += delegate { ShowStep(4); };
             btnScreensaver.Click += delegate { ShowStep(5); };
             btnSettings.Click   += delegate(object s, EventArgs e) { ShowStep(3); };
+            btnEe.Click         += delegate { LaunchEeLevel(); };
             renderStep.HistorySourceChosen += delegate { ShowStep(2); };
             btnTheme.Click      += OnToggleTheme;
             btnRestart.Click    += OnRestart;
@@ -283,6 +288,20 @@ namespace Znake.ControlPanel
             settings.Save(dataRoot);
         }
 
+        private void RevealEeLevel()
+        {
+            if (btnEe.Visible) return;
+            btnEe.Visible = true;
+            EeSoundBank.PlayCueOnce(EeCue.Unlock);
+        }
+
+        private void LaunchEeLevel()
+        {
+            EeSoundBank.PlayCueOnce(EeCue.Unlock);
+            using (var ee = new EeLiveForm(EeLevel.DefaultSeed, EeLiveForm.DefaultFolder(), null, true))
+                ee.ShowDialog(this);
+        }
+
         private bool CanRestart
         {
             get { return runStep.Machine.State != RunStepState.Running && !renderStep.IsRendering; }
@@ -350,8 +369,23 @@ namespace Znake.ControlPanel
         {
             // suppress shortcuts when a text input is focused
             Control focused = FindFocusedControl(this);
-            if (focused is TextBoxBase || focused is ComboBox || focused is NumericUpDown)
+            if (focused is TextBoxBase || focused is ComboBox || focused is NumericUpDown || focused is ListBox || focused is ListView)
                 return base.ProcessCmdKey(ref msg, keyData);
+
+            // Hidden EE entry: two distinct E presses (key repeat rejected via
+            // the previous-key-state bit) reveal the Crazy Wild tile. Other
+            // keys reset the sequence; reveal latches until the panel closes.
+            // Once revealed, E is no longer consumed so ordinary controls keep it.
+            bool keyRepeat = EeKeySequence.IsKeyRepeat(msg.LParam.ToInt64());
+            if (!eeSequence.Revealed)
+            {
+                if (keyData == Keys.E)
+                {
+                    if (!keyRepeat && eeSequence.Feed(true, false)) RevealEeLevel();
+                    return true;
+                }
+                if (!keyRepeat) eeSequence.Feed(false, false);
+            }
 
             if (keyData == Keys.F5)
             {
@@ -506,6 +540,114 @@ namespace Znake.ControlPanel
                 notifyIcon.Dispose();
                 notifyIcon = null;
             }
+        }
+    }
+
+    /// <summary>
+    /// Crazy Wild EE tile: procedurally drawn irregular neon serpent/vine
+    /// trails over a dark ground with a readable EE label. Concealed until
+    /// the hidden E-E sequence reveals it; matches panel tile height and
+    /// remains fully keyboard/screen-reader reachable once visible.
+    /// </summary>
+    internal sealed class CrazyWildTile : Button
+    {
+        internal CrazyWildTile()
+        {
+            Text = "EE level";
+            Width = 124;
+            Visible = false;
+            FlatStyle = FlatStyle.Flat;
+            TabStop = true;
+            AccessibleName = "EE level";
+            AccessibleDescription = "Hidden EE level. Activate to start the fullscreen EE simulation.";
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            MouseEnter += delegate { hotTile = true; Invalidate(); };
+            MouseLeave += delegate { hotTile = false; Invalidate(); };
+        }
+
+        private bool hotTile;
+        private bool pressedTile;
+
+        protected override void OnMouseDown(MouseEventArgs mevent)
+        {
+            pressedTile = true;
+            Invalidate();
+            base.OnMouseDown(mevent);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs mevent)
+        {
+            pressedTile = false;
+            Invalidate();
+            base.OnMouseUp(mevent);
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnGotFocus(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            Invalidate();
+            base.OnLostFocus(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            PaintTile(e.Graphics);
+        }
+
+        private void PaintTile(Graphics g)
+        {
+            Rectangle bounds = ClientRectangle;
+            bool pressed = pressedTile;
+            bool focused = Focused;
+            bool hot = hotTile;
+
+            using (var ground = new SolidBrush(Color.FromArgb(18, 4, 32)))
+                g.FillRectangle(ground, bounds);
+            using (var wash = new SolidBrush(Color.FromArgb(pressed ? 70 : hot ? 48 : 26, 255, 43, 214)))
+                g.FillRectangle(wash, new Rectangle(bounds.X, bounds.Y + bounds.Height - 7, bounds.Width, 7));
+
+            var trail = new Random(20261209);
+            Color[] neon =
+            {
+                Color.FromArgb(64, 255, 140), Color.FromArgb(255, 43, 214),
+                Color.FromArgb(43, 226, 255), Color.FromArgb(255, 214, 64)
+            };
+            for (int lane = 0; lane < 4; lane++)
+            {
+                using (var pen = new Pen(neon[lane], lane % 2 == 0 ? 2.4f : 1.4f))
+                {
+                    var points = new System.Collections.Generic.List<Point>();
+                    int y = 4 + lane * 6 + (lane == 3 ? 0 : 2);
+                    for (int x = 2; x <= bounds.Width - 4; x += 11)
+                    {
+                        points.Add(new Point(bounds.X + x, bounds.Y + y + trail.Next(-3, 4)));
+                        if (lane % 2 == 0) points.Add(new Point(bounds.X + x + 5, bounds.Y + y + trail.Next(-5, 6)));
+                    }
+                    g.DrawLines(pen, points.ToArray());
+                }
+            }
+
+            using (var border = new Pen(hot || focused ? Color.FromArgb(255, 214, 64) : Color.FromArgb(64, 255, 140), 1.6f))
+                g.DrawRectangle(border, bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
+
+            using (var font = new Font(Font, FontStyle.Bold))
+            {
+                string label = "EE level";
+                SizeF size = g.MeasureString(label, font);
+                float x = bounds.X + (bounds.Width - size.Width) / 2;
+                float y = bounds.Y + (bounds.Height - size.Height) / 2 + (pressed ? 1 : 0);
+                using (var shadow = new SolidBrush(Color.FromArgb(255, 43, 214)))
+                    g.DrawString(label, font, shadow, x + 2, y + 2);
+                using (var ink = new SolidBrush(Color.White))
+                    g.DrawString(label, font, ink, x, y);
+            }
+            if (focused) ControlPaint.DrawFocusRectangle(g, bounds, ForeColor, BackColor);
         }
     }
 }

@@ -21,6 +21,15 @@ namespace Znake
 
             switch (option[0].Replace('-', '/'))
             {
+                case "/ee":
+                    try { RunEe(args); }
+                    catch (ArgumentException error)
+                    {
+                        Console.Error.WriteLine(error.Message);
+                        Console.Error.WriteLine("Usage: Znake.scr /ee [--seed N] [--folder PATH] [--ticks N] [--windowed|--fullscreen]");
+                        Environment.ExitCode = 2;
+                    }
+                    break;
                 case "/s":
                     if (WindowsDesktop.IsCurrent()) RunScreen();
                     break;
@@ -38,6 +47,72 @@ namespace Znake
                     }
                     break;
             }
+        }
+
+        private static void RunEe(string[] args)
+        {
+            uint seed = EeLevel.DefaultSeed;
+            string folder = null;
+            long? maxTicks = null;
+            bool fullScreen = true;
+            for (int i = 1; i < args.Length; i++)
+            {
+                string flag = args[i].ToLowerInvariant();
+                string inline = null;
+                int eq = flag.IndexOf('=');
+                if (eq > 0) { inline = args[i].Substring(eq + 1); flag = flag.Substring(0, eq); }
+                if (flag == "--seed" || flag == "/seed")
+                {
+                    uint parsed;
+                    string text = EeFlagValue(args, ref i, inline);
+                    if (text == null || !uint.TryParse(text, out parsed)) throw new ArgumentException("--seed needs a uint value.");
+                    seed = parsed;
+                }
+                else if (flag == "--folder" || flag == "/folder")
+                {
+                    folder = EeFlagValue(args, ref i, inline);
+                    if (String.IsNullOrWhiteSpace(folder)) throw new ArgumentException("--folder needs a path.");
+                }
+                else if (flag == "--ticks" || flag == "/ticks")
+                {
+                    long parsed;
+                    string text = EeFlagValue(args, ref i, inline);
+                    if (text == null || !long.TryParse(text, out parsed) || parsed <= 0)
+                        throw new ArgumentException("--ticks needs a positive value.");
+                    maxTicks = parsed;
+                }
+                else if (flag == "--windowed" || flag == "/windowed" || flag == "--window" || flag == "/window")
+                {
+                    fullScreen = false;
+                }
+                else if (flag == "--fullscreen" || flag == "/fullscreen")
+                {
+                    fullScreen = true;
+                }
+                else if (inline != null || flag.StartsWith("--") || flag.StartsWith("/"))
+                {
+                    throw new ArgumentException("Unknown /ee flag: " + args[i]);
+                }
+                else
+                {
+                    throw new ArgumentException("Unexpected /ee argument: " + args[i]);
+                }
+            }
+            if (folder == null) folder = EeLiveForm.DefaultFolder();
+            using (var form = new EeLiveForm(seed, folder, maxTicks, fullScreen))
+                Application.Run(form);
+        }
+
+        private static string EeFlagValue(string[] args, ref int index, string inline)
+        {
+            if (inline != null) return inline.Length == 0 ? null : inline;
+            if (index + 1 >= args.Length) return null;
+            string next = args[index + 1];
+            if (next.StartsWith("--") || next.StartsWith("/seed") || next.StartsWith("/folder")
+                || next.StartsWith("/ticks") || next.StartsWith("/windowed") || next.StartsWith("/fullscreen")
+                || next.StartsWith("/window"))
+                return null;
+            return args[++index];
         }
 
         private static void RunScreen()

@@ -15,9 +15,17 @@ namespace Znake.Tests
         public static void Run()
         {
             OutputAliasesAreRejected();
+            ReservedNamesAreRejectedAnywhere();
+            LinkedFolderAliasesAreRejected();
             LargeExportPolicy();
             MetadataRoundTrip();
             PairPublicationIsTransactional();
+            InterruptedPublicationIsRolledBack();
+            DestinationLockIsExclusive();
+            ExportCancellationObservesItsMarker();
+            CancellationPreservesPublishedPair();
+            CancellationDuringStreamingPreservesPublishedPair();
+            PanelCancellationSemantics();
             RenderJobOwnsProcessTree();
             HistoryStoresRelativeAndAbsoluteMovies();
             RenderStepEmitsSafetyArguments();
@@ -104,6 +112,132 @@ namespace Znake.Tests
                 }), "A missing destination directory is rejected");
             }
             finally { DeleteTree(root); }
+        }
+
+        // A run artifact keeps its name wherever it lives: an export may not
+        // take the name of the live checkpoint, its recovery copy, the lock or
+        // any other file a recording owns.
+        private static void ReservedNamesAreRejectedAnywhere()
+        {
+            string root = TempRoot();
+            try
+            {
+                string run = Path.Combine(root, "run");
+                string other = Path.Combine(root, "other");
+                Directory.CreateDirectory(run);
+                Directory.CreateDirectory(other);
+                string log = Path.Combine(run, "show.log.jsonl");
+                File.WriteAllText(log, "");
+                string background = Path.Combine(run, "show.first-frame.png");
+                File.WriteAllText(background, "png");
+
+                string[] reserved =
+                {
+                    "world.json", "world.previous.json", "world.lock", "world.recovery.json",
+                    "progress.json", "render.json", "series.jsonl", "status.log", "run-info.txt",
+                    "show.log.jsonl", "show.first-frame.png", "background.png", "stop.signal"
+                };
+                foreach (string name in reserved)
+                {
+                    TestRunner.Check(Throws(delegate
+                    {
+                        Znake.Replay.Program.ValidateOutputPath(log, Path.Combine(other, name), background);
+                    }), "A reserved run artifact name is rejected in any folder: " + name);
+                }
+                TestRunner.Check(Throws(delegate
+                {
+                    Znake.Replay.Program.ValidateOutputPath(log, Path.Combine(other, "WORLD.RECOVERY.JSON"), background);
+                }), "A reserved run artifact name is rejected regardless of case");
+                TestRunner.Check(!Throws(delegate
+                {
+                    Znake.Replay.Program.ValidateOutputPath(log, Path.Combine(other, "show-replay.mp4"), background);
+                }), "An ordinary movie name is accepted in any folder");
+            }
+            finally { DeleteTree(root); }
+        }
+
+        // A junction cannot hide the protected artifacts of a run behind
+        // another path.
+        private static void LinkedFolderAliasesAreRejected()
+        {
+            string root = TempRoot();
+            try
+            {
+                string run = Path.Combine(root, "run");
+                Directory.CreateDirectory(run);
+                string log = Path.Combine(run, "show.log.jsonl");
+                File.WriteAllText(log, "");
+                string background = Path.Combine(run, "background.dat");
+                File.WriteAllText(background, "png");
+                string link = Path.Combine(root, "link");
+                if (!TryCreateJunction(link, run))
+                {
+                    Console.WriteLine("Junction aliases skipped: the host refused to create a directory link.");
+                    return;
+                }
+                TestRunner.Check(Throws(delegate
+                {
+                    Znake.Replay.Program.ValidateOutputPath(log, Path.Combine(link, "background.dat"), background);
+                }), "A linked folder cannot hide the replay background");
+                TestRunner.Check(Throws(delegate
+                {
+                    Znake.Replay.Program.ValidateOutputPath(log, Path.Combine(link, "show.log.jsonl"), background);
+                }), "A linked folder cannot hide the recording log");
+                TestRunner.Check(Throws(delegate
+                {
+                    Znake.Replay.Program.ValidateOutputPath(log, Path.Combine(link, "world.recovery.json"), background);
+                }), "A linked folder cannot hide the run recovery file");
+            }
+            finally
+            {
+                RemoveJunction(Path.Combine(root, "link"));
+                DeleteTree(root);
+            }
+        }
+
+        private static bool TryCreateJunction(string link, string target)
+        {
+            try
+            {
+                var info = new ProcessStartInfo("cmd.exe",
+                    "/d /c mklink /J \"" + link + "\" \"" + target + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (Process process = Process.Start(info))
+                {
+                    process.StandardOutput.ReadToEnd();
+                    process.StandardError.ReadToEnd();
+                    process.WaitForExit(15000);
+                    return Directory.Exists(link);
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static void RemoveJunction(string link)
+        {
+            try
+            {
+                if (!Directory.Exists(link)) return;
+                var info = new ProcessStartInfo("cmd.exe", "/d /c rmdir \"" + link + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (Process process = Process.Start(info))
+                {
+                    process.StandardOutput.ReadToEnd();
+                    process.StandardError.ReadToEnd();
+                    process.WaitForExit(15000);
+                }
+            }
+            catch (Exception) { }
         }
 
         private static void LargeExportPolicy()
@@ -254,6 +388,315 @@ namespace Znake.Tests
                     "Successful rollback consumes its backup");
             }
             finally { DeleteTree(root); }
+        }
+
+        // A publication that was killed between its two renames leaves the
+        // destination with a new movie beside stale metadata. The journal makes
+        // that state recoverable.
+        private static void InterruptedPublicationIsRolledBack()
+        {
+            string root = TempRoot();
+            try
+            {
+                string mp4 = Path.Combine(root, "output.mp4");
+                string sidecar = mp4 + ".render.json";
+                string journalPath = Znake.Replay.Program.RenderPublishJournalPath(mp4);
+                string stagedMp4 = Path.Combine(root, "staged.mp4");
+                string stagedSidecar = Path.Combine(root, "staged.render.json");
+
+                // The pair was fully renamed but the journal was never closed.
+                File.WriteAllText(mp4, "new-mp4");
+                File.WriteAllText(sidecar, "new-sidecar");
+                string backupMp4 = mp4 + ".interrupted.bak";
+                string backupSidecar = sidecar + ".interrupted.bak";
+                File.WriteAllText(backupMp4, "old-mp4");
+                File.WriteAllText(backupSidecar, "old-sidecar");
+                Znake.Replay.Program.WritePublishJournal(journalPath, new RenderPublishJournal
+                {
+                    Output = mp4,
+                    Sidecar = sidecar,
+                    StagedMp4 = stagedMp4,
+                    StagedSidecar = stagedSidecar,
+                    BackupMp4 = backupMp4,
+                    BackupSidecar = backupSidecar,
+                    Mp4Pending = true,
+                    SidecarPending = true,
+                    Mp4Published = true,
+                    SidecarPublished = true,
+                    Completed = false
+                });
+                TestRunner.Check(File.Exists(journalPath),
+                    "An interrupted publication leaves a recoverable journal");
+                Znake.Replay.Program.RecoverInterruptedPublish(mp4);
+                TestRunner.Check(File.ReadAllText(mp4) == "old-mp4" &&
+                    File.ReadAllText(sidecar) == "old-sidecar",
+                    "An interrupted publication is rolled back to the previous pair");
+                TestRunner.Check(!File.Exists(journalPath) && !File.Exists(backupMp4) &&
+                    !File.Exists(backupSidecar),
+                    "Recovery consumes the journal and its backups");
+
+                // The movie was renamed but the metadata never was: the
+                // destination must not keep a movie without its metadata.
+                File.WriteAllText(mp4, "new-mp4");
+                Znake.Replay.Program.WritePublishJournal(journalPath, new RenderPublishJournal
+                {
+                    Output = mp4,
+                    Sidecar = sidecar,
+                    StagedMp4 = stagedMp4,
+                    StagedSidecar = stagedSidecar,
+                    Mp4Pending = true,
+                    SidecarPending = false,
+                    Mp4Published = true,
+                    SidecarPublished = false,
+                    Completed = false
+                });
+                Znake.Replay.Program.RecoverInterruptedPublish(mp4);
+                TestRunner.Check(!File.Exists(mp4) && File.ReadAllText(sidecar) == "old-sidecar",
+                    "A half published movie is removed and the previous metadata is kept");
+
+                // A completed journal only leaves bookkeeping behind.
+                File.WriteAllText(mp4, "new-mp4");
+                File.WriteAllText(sidecar, "new-sidecar");
+                Znake.Replay.Program.WritePublishJournal(journalPath, new RenderPublishJournal
+                {
+                    Output = mp4,
+                    Sidecar = sidecar,
+                    StagedMp4 = stagedMp4,
+                    StagedSidecar = stagedSidecar,
+                    Mp4Pending = true,
+                    SidecarPending = true,
+                    Mp4Published = true,
+                    SidecarPublished = true,
+                    Completed = true
+                });
+                Znake.Replay.Program.RecoverInterruptedPublish(mp4);
+                TestRunner.Check(File.ReadAllText(mp4) == "new-mp4" &&
+                    File.ReadAllText(sidecar) == "new-sidecar" && !File.Exists(journalPath),
+                    "A completed publication is kept and its journal is cleared");
+            }
+            finally { DeleteTree(root); }
+        }
+
+        // Two exports may not interleave their publication renames.
+        private static void DestinationLockIsExclusive()
+        {
+            string root = TempRoot();
+            try
+            {
+                string mp4 = Path.Combine(root, "output.mp4");
+                using (RenderDestinationLock first = Znake.Replay.Program.AcquireDestination(mp4))
+                {
+                    TestRunner.Check(first != null && File.Exists(mp4 + ".render.lock"),
+                        "A claimed destination holds an exclusive lock");
+                    TestRunner.Check(Throws(delegate { Znake.Replay.Program.AcquireDestination(mp4); }),
+                        "A second export cannot claim the same destination");
+                }
+                TestRunner.Check(!File.Exists(mp4 + ".render.lock"),
+                    "The destination lock is released when the export ends");
+                using (RenderDestinationLock again = Znake.Replay.Program.AcquireDestination(mp4))
+                {
+                    TestRunner.Check(again != null,
+                        "The destination can be claimed again after the export ends");
+                }
+                TestRunner.Check(!File.Exists(mp4 + ".render.lock"),
+                    "No destination lock is left behind");
+            }
+            finally { DeleteTree(root); }
+        }
+
+        private static void ExportCancellationObservesItsMarker()
+        {
+            string root = TempRoot();
+            bool previous = Znake.Replay.Program.ConsoleCanceled;
+            try
+            {
+                Znake.Replay.Program.ConsoleCanceled = false;
+                string absent = Path.Combine(root, "absent.cancel");
+                var cancellation = new ExportCancellation(absent);
+                TestRunner.Check(!cancellation.IsCancellationRequested,
+                    "An absent marker does not cancel an export");
+                TestRunner.Check(!Throws(delegate { cancellation.ThrowIfCancellationRequested(); }),
+                    "An absent marker does not interrupt an export");
+                File.WriteAllText(absent, "cancel");
+                TestRunner.Check(cancellation.IsCancellationRequested,
+                    "A present marker cancels an export");
+                TestRunner.Check(Throws(delegate { cancellation.ThrowIfCancellationRequested(); }),
+                    "A present marker interrupts an export");
+                TestRunner.Check(!new ExportCancellation(null).IsCancellationRequested,
+                    "No marker path never cancels an export");
+                TestRunner.Check(!new ExportCancellation("").IsCancellationRequested,
+                    "An empty marker path never cancels an export");
+                TestRunner.Check(!new ExportCancellation("   ").IsCancellationRequested,
+                    "A blank marker path never cancels an export");
+            }
+            finally
+            {
+                Znake.Replay.Program.ConsoleCanceled = previous;
+                DeleteTree(root);
+            }
+        }
+
+        // A canceled export exits with code 3, never reports completion and
+        // leaves the published pair byte-identical.
+        private static void CancellationPreservesPublishedPair()
+        {
+            string root = TempRoot();
+            try
+            {
+                string folder = Path.Combine(root, "run");
+                Directory.CreateDirectory(folder);
+                CreateRecording(folder, 4);
+                string log = Path.Combine(folder, "show.log.jsonl");
+                string mp4 = Path.Combine(folder, "output.mp4");
+                string sidecar = mp4 + ".render.json";
+                byte[] oldMp4 = Encoding.UTF8.GetBytes("previous-movie");
+                byte[] oldSidecar = Encoding.UTF8.GetBytes("previous-metadata");
+                File.WriteAllBytes(mp4, oldMp4);
+                File.WriteAllBytes(sidecar, oldSidecar);
+
+                string marker = Path.Combine(folder, "render.cancel");
+                File.WriteAllText(marker, "cancel");
+
+                TextWriter previousOut = Console.Out;
+                var captured = new StringWriter();
+                int exit;
+                try
+                {
+                    Console.SetOut(captured);
+                    exit = Znake.Replay.Program.Run(new[]
+                    {
+                        "--log", log, "--out", mp4, "--ticks-per-frame", "1", "--fps", "30",
+                        "--encoder", "cpu", "--cancel-file", marker
+                    });
+                }
+                finally { Console.SetOut(previousOut); }
+
+                string output = captured.ToString();
+                TestRunner.Check(exit == 3, "A canceled export exits with code 3");
+                TestRunner.Check(output.IndexOf("ZNAKE_RENDER_PROGRESS|complete", StringComparison.Ordinal) < 0,
+                    "A canceled export never reports completion");
+                TestRunner.Check(File.ReadAllBytes(mp4).SequenceEqual(oldMp4) &&
+                    File.ReadAllBytes(sidecar).SequenceEqual(oldSidecar),
+                    "A canceled export leaves the published pair byte-identical");
+                TestRunner.Check(Directory.GetFiles(folder, "*.mp4").Length == 1 &&
+                    Directory.GetFiles(folder, "*.tmp").Length == 0 &&
+                    Directory.GetFiles(folder, "*.render.commit.json").Length == 0 &&
+                    Directory.GetFiles(folder, "*.render.lock").Length == 0,
+                    "A canceled export leaves no staged file, journal or lock behind");
+            }
+            finally { DeleteTree(root); }
+        }
+
+        // The same contract when the cancel arrives while the encoder runs.
+        private static void CancellationDuringStreamingPreservesPublishedPair()
+        {
+            string root = TempRoot();
+            try
+            {
+                string folder = Path.Combine(root, "run");
+                Directory.CreateDirectory(folder);
+                CreateRecording(folder, 8);
+                string log = Path.Combine(folder, "show.log.jsonl");
+                string mp4 = Path.Combine(folder, "output.mp4");
+                string sidecar = mp4 + ".render.json";
+                byte[] oldMp4 = Encoding.UTF8.GetBytes("previous-movie");
+                byte[] oldSidecar = Encoding.UTF8.GetBytes("previous-metadata");
+                File.WriteAllBytes(mp4, oldMp4);
+                File.WriteAllBytes(sidecar, oldSidecar);
+
+                string marker = Path.Combine(folder, "render.cancel");
+                string fake = Path.Combine(folder, "fake-ffmpeg.cmd");
+                File.WriteAllText(fake,
+                    "@echo off\r\n" +
+                    "if \"%2\"==\"-version\" (echo ffmpeg version fake-test & exit /b 0)\r\n" +
+                    "echo cancel>\"" + marker + "\"\r\n" +
+                    "ping -n 6 127.0.0.1 >nul\r\n",
+                    new UTF8Encoding(false));
+
+                TextWriter previousOut = Console.Out;
+                var captured = new StringWriter();
+                int exit;
+                try
+                {
+                    Console.SetOut(captured);
+                    exit = Znake.Replay.Program.Run(new[]
+                    {
+                        "--log", log, "--out", mp4, "--ticks-per-frame", "1", "--fps", "30",
+                        "--encoder", "cpu", "--ffmpeg", fake, "--cancel-file", marker,
+                        "--pipeline-depth", "1"
+                    });
+                }
+                finally { Console.SetOut(previousOut); }
+
+                string output = captured.ToString();
+                TestRunner.Check(exit == 3, "A canceled stream exits with code 3");
+                TestRunner.Check(output.IndexOf("ZNAKE_RENDER_PROGRESS|complete", StringComparison.Ordinal) < 0,
+                    "A canceled stream never reports completion");
+                TestRunner.Check(File.ReadAllBytes(mp4).SequenceEqual(oldMp4) &&
+                    File.ReadAllBytes(sidecar).SequenceEqual(oldSidecar),
+                    "A canceled stream leaves the published pair byte-identical");
+                TestRunner.Check(Directory.GetFiles(folder, "*.mp4").Length == 1 &&
+                    Directory.GetFiles(folder, "*.tmp").Length == 0 &&
+                    Directory.GetFiles(folder, "*.render.commit.json").Length == 0 &&
+                    Directory.GetFiles(folder, "*.render.lock").Length == 0,
+                    "A canceled stream leaves no staged file, journal or lock behind");
+            }
+            finally { DeleteTree(root); }
+        }
+
+        // The panel never reports a canceled render as complete and never
+        // force-terminates the replay while it is publishing the new pair.
+        private static void PanelCancellationSemantics()
+        {
+            TestRunner.Check(RenderStep.ClassifyRenderOutcome(0, false, true) == RenderStep.RenderOutcome.Complete,
+                "A published movie with exit code 0 is a completed render");
+            TestRunner.Check(RenderStep.ClassifyRenderOutcome(3, true, true) == RenderStep.RenderOutcome.Canceled,
+                "A canceled render keeps the previous movie and is not reported complete");
+            TestRunner.Check(RenderStep.ClassifyRenderOutcome(0, true, false) == RenderStep.RenderOutcome.Canceled,
+                "A canceled render without a movie is reported canceled");
+            TestRunner.Check(RenderStep.ClassifyRenderOutcome(1, false, false) == RenderStep.RenderOutcome.Failed,
+                "A failed render is reported as a failure");
+
+            string command = Environment.GetEnvironmentVariable("ComSpec");
+            if (String.IsNullOrEmpty(command)) command = "cmd.exe";
+            var info = new ProcessStartInfo(command, "/c ping -n 30 127.0.0.1 > nul")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (RenderJob job = RenderJob.Create())
+            using (Process process = Process.Start(info))
+            {
+                TestRunner.Check(job != null && job.TryAssign(process),
+                    "The fake replay process joins the render job");
+                TestRunner.Check(!RenderStep.AwaitCancellation(process, job, true, 500),
+                    "A stuck replay is not force-terminated while it publishes");
+                TestRunner.Check(!process.HasExited,
+                    "The publish window keeps the replay process alive");
+                TestRunner.Check(RenderStep.AwaitCancellation(process, job, false, 500),
+                    "A stuck replay is terminated once the publish window is over");
+                TestRunner.Check(process.WaitForExit(5000),
+                    "The replay process tree is gone after the cancellation");
+            }
+        }
+
+        private static void CreateRecording(string folder, int ticks)
+        {
+            var world = new World(16, 10, 77, null, 10);
+            world.StartShow(2, true, true);
+            using (ShowLog log = ShowLog.Open(folder, 1))
+            {
+                log.Start(world, new SaverSettings(), new Rectangle(0, 0, 160, 100), null, Point.Empty, 4);
+                for (int tick = 0; tick <= ticks; tick++)
+                {
+                    world.Ticks = tick;
+                    world.ShowSeconds = tick * World.StepSeconds;
+                    world.Fruits.Add(new Fruit(world.NewId(), world.Snakes[0], new Cell(tick * 2, 0), 60)
+                        { Tone = new Rgb(tick == 0 ? 255 : 0, tick == 1 ? 255 : 0, tick == 2 ? 255 : 0) });
+                    if (tick == ticks) world.ShowComplete = true;
+                    log.Record(world, 0, true, 0);
+                }
+            }
         }
 
         private static void RenderJobOwnsProcessTree()

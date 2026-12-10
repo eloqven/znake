@@ -45,6 +45,8 @@ namespace Znake.ControlPanel
         private Process renderProcess;
         private RenderJob renderJob;
         private string renderCancelFile;
+        private string renderOutputPath;
+        private volatile bool publishWindow;
         private bool cancelRequested;
         private bool suppressCompletion;
 
@@ -184,6 +186,8 @@ namespace Znake.ControlPanel
             IsRendering = true;
             cancelRequested = false;
             suppressCompletion = false;
+            publishWindow = false;
+            renderOutputPath = mp4;
             renderCancelFile = cancelFile;
             runList.Enabled=false;
             btnRender.Enabled = false;
@@ -198,7 +202,13 @@ namespace Znake.ControlPanel
             {
                 RenderProgress parsed;
                 if(RenderProgress.TryParse(e.Data,out parsed))
+                {
                     lock(progressLock) latestProgress=parsed;
+                    // The publication window is the short span in which the new
+                    // movie and its metadata are renamed into place.
+                    if(parsed.Phase=="publish") publishWindow=true;
+                    else if(parsed.Phase=="complete") publishWindow=false;
+                }
             };
             proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
@@ -275,7 +285,10 @@ namespace Znake.ControlPanel
                     {
                         // Give the replay a chance to remove its staged MP4 and
                         // preserve the previous pair, then bound a stuck encoder.
-                        if (!process.WaitForExit(10000)) job.TryTerminate();
+                        // During the publication window the tree is never force
+                        // terminated: killing it between the two renames could
+                        // split the published pair.
+                        if (!process.WaitForExit(10000) && !InPublishWindow()) job.TryTerminate();
                     }
                     catch (Exception) { }
                 });
@@ -289,13 +302,7 @@ namespace Znake.ControlPanel
             CancelRender();
             Process process = renderProcess;
             RenderJob job = renderJob;
-            bool exited = process == null || WaitForProcess(process, timeoutMilliseconds);
-            if (!exited && job != null) { job.TryTerminate(); exited = WaitForProcess(process, 5000); }
-            if (!exited && process != null)
-            {
-                try { if (!process.HasExited) process.Kill(); } catch (Exception) { }
-                exited = WaitForProcess(process, 2000);
-            }
+            bool exited = AwaitCancellation(process, job, InPublishWindow(), timeoutMilliseconds);
             if (!exited)
             {
                 suppressCompletion = false;
@@ -311,6 +318,42 @@ namespace Znake.ControlPanel
             renderProcess = null;
             CleanupCancelFile();
             return true;
+        }
+
+        // Wait for the replay to unwind on its own, then bound a stuck encoder.
+        // The process tree is never force terminated while the new pair is
+        // being published: a kill between the two renames could leave the
+        // destination with a new movie beside stale metadata.
+        internal static bool AwaitCancellation(Process process, RenderJob job, bool publishWindow, int timeoutMilliseconds)
+        {
+            if (process == null) return true;
+            bool exited = WaitForProcess(process, timeoutMilliseconds);
+            if (!exited && job != null && !publishWindow)
+            {
+                job.TryTerminate();
+                exited = WaitForProcess(process, 5000);
+            }
+            if (!exited && process != null && !publishWindow)
+            {
+                try { if (!process.HasExited) process.Kill(); } catch (Exception) { }
+                exited = WaitForProcess(process, 2000);
+            }
+            return exited;
+        }
+
+        // True while the replay is renaming the new movie and its metadata into
+        // place. The progress stream is the primary signal; the publication
+        // journal is the on-disk fallback for a panel that missed the line.
+        private bool InPublishWindow()
+        {
+            if (publishWindow) return true;
+            try
+            {
+                if (String.IsNullOrEmpty(renderOutputPath)) return false;
+                string output = Path.GetFullPath(renderOutputPath);
+                return File.Exists(Znake.Replay.Program.RenderPublishJournalPath(output));
+            }
+            catch (Exception) { return false; }
         }
 
         private static bool WaitForProcess(Process process, int milliseconds)
@@ -341,6 +384,7 @@ namespace Znake.ControlPanel
             if(progress.Phase=="select"){renderProgressText.Text="Selecting encoder…";return;}
             if(progress.Phase=="retry"){renderProgressText.Text="Hardware encoder failed; retrying CPU…";return;}
             if(progress.Phase=="finalize"){renderProgressText.Text="Finalizing MP4… (all frames submitted)";return;}
+            if(progress.Phase=="publish"){renderProgressText.Text="Publishing MP4 and metadata…";return;}
             if(progress.Phase=="complete"){renderProgressText.Text="100.0%";return;}
             string eta=progress.RemainingSeconds.HasValue?
                 " | ETA "+FormatRenderDuration(progress.RemainingSeconds.Value):"";
@@ -375,7 +419,8 @@ namespace Znake.ControlPanel
             if (finishedJob != null) finishedJob.Dispose();
             if (suppressCompletion) { suppressCompletion = false; return; }
 
-            if (exitCode == 0 && File.Exists(mp4))
+            RenderOutcome outcome = ClassifyRenderOutcome(exitCode, wasCanceled, File.Exists(mp4));
+            if (outcome == RenderOutcome.Complete)
             {
                 renderProgressBar.Value=1000;
                 renderProgressText.Text="100.0% | "+FormatRenderDuration(exportClock.Elapsed.TotalSeconds);
@@ -450,7 +495,7 @@ namespace Znake.ControlPanel
                 if(HistoryView.Visible) RefreshHistory();
                 if (RenderComplete != null) RenderComplete(this, EventArgs.Empty);
             }
-            else if (wasCanceled || exitCode == 3)
+            else if (outcome == RenderOutcome.Canceled)
             {
                 renderProgressText.Text="Render canceled";
                 lblStatus.Text = "Render canceled. Any previously published MP4 was preserved.";
@@ -464,6 +509,17 @@ namespace Znake.ControlPanel
                 lblStatus.Text = "Render failed (exit " + exitCode + "). " + (error??"See recording and encoder settings.");
                 btnPlay.Enabled = File.Exists(txtMp4.Text.Trim());
             }
+        }
+
+        internal enum RenderOutcome { Complete, Canceled, Failed }
+
+        // The published pair is the only proof of success. A canceled run never
+        // reports completion, even when an older movie is still on disk.
+        internal static RenderOutcome ClassifyRenderOutcome(int exitCode, bool wasCanceled, bool movieExists)
+        {
+            if (exitCode == 0 && movieExists) return RenderOutcome.Complete;
+            if (wasCanceled || exitCode == 3) return RenderOutcome.Canceled;
+            return RenderOutcome.Failed;
         }
 
         // Store a run-relative movie name when it lives in the run folder and an

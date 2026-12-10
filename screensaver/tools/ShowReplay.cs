@@ -241,6 +241,116 @@ namespace Znake.Replay
         }
     }
 
+    // An exclusive, cross-process claim on one destination. The lock file is
+    // created exclusively and held (open with no sharing) until the export
+    // finishes, so two exports cannot interleave their publication renames.
+    internal sealed class RenderDestinationLock : IDisposable
+    {
+        private readonly string path;
+        private FileStream stream;
+
+        private RenderDestinationLock(string path, FileStream stream)
+        {
+            this.path = path;
+            this.stream = stream;
+        }
+
+        internal static RenderDestinationLock Acquire(string output)
+        {
+            string path = output + ".render.lock";
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                FileStream stream;
+                try
+                {
+                    stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                }
+                catch (IOException)
+                {
+                    // The lock may be left behind by a killed export. It is only
+                    // stale when its owner is gone.
+                    if (attempt == 0 && TryReleaseStaleLock(path)) continue;
+                    throw new InvalidDataException("Another export is already writing to " + output + ".");
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    throw new InvalidDataException("Another export is already writing to " + output + ".");
+                }
+                try
+                {
+                    byte[] owner = Encoding.UTF8.GetBytes(
+                        Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture));
+                    stream.Write(owner, 0, owner.Length);
+                    stream.Flush();
+                }
+                catch (Exception) { }
+                return new RenderDestinationLock(path, stream);
+            }
+            throw new InvalidDataException("Another export is already writing to " + output + ".");
+        }
+
+        // A lock whose recorded owner is no longer running cannot block a
+        // later export. A lock that is still open belongs to a live export.
+        private static bool TryReleaseStaleLock(string path)
+        {
+            try
+            {
+                string owner;
+                using (var reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var text = new StreamReader(reader, Encoding.UTF8))
+                    owner = text.ReadToEnd();
+                int pid;
+                if (!Int32.TryParse(owner.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out pid))
+                    return false;
+                if (IsProcessRunning(pid)) return false;
+                File.Delete(path);
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        private static bool IsProcessRunning(int pid)
+        {
+            try
+            {
+                using (Process process = Process.GetProcessById(pid)) return !process.HasExited;
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+        }
+
+        public void Dispose()
+        {
+            if (stream != null)
+            {
+                try { stream.Dispose(); } catch (Exception) { }
+                stream = null;
+            }
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    // A durable marker for a publication that was interrupted between its two
+    // renames. The next export to the same destination reconciles it.
+    [DataContract]
+    internal sealed class RenderPublishJournal
+    {
+        [DataMember(Name = "output")] public string Output;
+        [DataMember(Name = "sidecar")] public string Sidecar;
+        [DataMember(Name = "stagedMp4")] public string StagedMp4;
+        [DataMember(Name = "stagedSidecar")] public string StagedSidecar;
+        [DataMember(Name = "backupMp4")] public string BackupMp4;
+        [DataMember(Name = "backupSidecar")] public string BackupSidecar;
+        [DataMember(Name = "mp4Pending")] public bool Mp4Pending;
+        [DataMember(Name = "sidecarPending")] public bool SidecarPending;
+        [DataMember(Name = "mp4Published")] public bool Mp4Published;
+        [DataMember(Name = "sidecarPublished")] public bool SidecarPublished;
+        [DataMember(Name = "completed")] public bool Completed;
+    }
+
     internal sealed class StreamResult
     {
         internal int ExitCode;
@@ -263,10 +373,14 @@ namespace Znake.Replay
     // Windows job accounting measures the whole encoder process tree. A
     // configured ffmpeg path may be a launcher (for example a Chocolatey
     // shim) that runs the real encoder as a child, so the started process
-    // alone would under-report encoder CPU.
+    // alone would under-report encoder CPU. The job also carries the
+    // kill-on-close limit, so terminating it reaps the real encoder instead
+    // of only the launcher.
     internal sealed class EncoderJob : IDisposable
     {
         private const int JobObjectBasicAccountingInformationClass = 1;
+        private const int JobObjectExtendedLimitInformationClass = 9;
+        private const uint JobObjectLimitKillOnJobClose = 0x2000;
         private IntPtr handle;
 
         private EncoderJob(IntPtr handle) { this.handle = handle; }
@@ -274,13 +388,37 @@ namespace Znake.Replay
         internal static EncoderJob TryCreate()
         {
             IntPtr job = CreateJobObject(IntPtr.Zero, null);
-            return job == IntPtr.Zero ? null : new EncoderJob(job);
+            if (job == IntPtr.Zero) return null;
+            var limits = new JobObjectExtendedLimitInformation();
+            limits.BasicLimitInformation.LimitFlags = JobObjectLimitKillOnJobClose;
+            int length = Marshal.SizeOf(typeof(JobObjectExtendedLimitInformation));
+            IntPtr buffer = Marshal.AllocHGlobal(length);
+            try
+            {
+                Marshal.StructureToPtr(limits, buffer, false);
+                if (!SetInformationJobObject(job, JobObjectExtendedLimitInformationClass, buffer, (uint)length))
+                {
+                    CloseHandle(job);
+                    return null;
+                }
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+            return new EncoderJob(job);
         }
 
         internal bool TryAssign(Process process)
         {
             if (process == null || handle == IntPtr.Zero) return false;
             try { return AssignProcessToJobObject(handle, process.Handle); }
+            catch (Exception) { return false; }
+        }
+
+        // Terminate every process in the encoder tree, including a real encoder
+        // started by a launcher shim.
+        internal bool TryTerminate()
+        {
+            if (handle == IntPtr.Zero) return false;
+            try { return TerminateJobObject(handle, 1); }
             catch (Exception) { return false; }
         }
 
@@ -318,11 +456,53 @@ namespace Znake.Replay
             public uint TotalTerminatedProcesses;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobObjectBasicLimitInformation
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoCounters
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobObjectExtendedLimitInformation
+        {
+            public JobObjectBasicLimitInformation BasicLimitInformation;
+            public IoCounters IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateJobObject(IntPtr jobAttributes, string name);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr job, int informationClass, IntPtr information, uint length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool QueryInformationJobObject(IntPtr job, int informationClass,
@@ -487,12 +667,17 @@ namespace Znake.Replay
                 AddFallFrames(ref scenes, ref sceneFrames, frameLimit, flashes, fps, speed, gameTime, start.InitialTick);
                 frameTimed = true;
             }
+            string legacyTemporary = null, legacyFrames = null;
+            bool keepLegacyFrames = false;
+            RenderDestinationLock destinationLock = null;
             try
             {
+            destinationLock = AcquireDestination(output);
             using (Bitmap background = LoadBackground(backgroundPath, start))
             {
                 string frameRoot = frames == null ? folder : Path.GetFullPath(frames);
                 frames = Path.Combine(frameRoot, "replay-frames-" + Guid.NewGuid().ToString("N"));
+                legacyFrames = frames;
                 Directory.CreateDirectory(frames);
 
                 Console.WriteLine("show " + start.Show + " seed " + start.Seed + " cast " + start.Cast +
@@ -543,6 +728,7 @@ namespace Znake.Replay
                 string ffmpeg = FindFfmpeg(ffmpegPath);
                 if (ffmpeg == null)
                 {
+                    keepLegacyFrames = true;
                     Console.WriteLine("Frames written to " + frames + "; ffmpeg was not found, so no mp4 was encoded.");
                     return 0;
                 }
@@ -551,29 +737,42 @@ namespace Znake.Replay
                 string selectedCodec = selection.Codec;
                 Console.WriteLine("encoding with " + selectedCodec +
                     (String.IsNullOrEmpty(selection.FallbackReason) ? "" : " (" + selection.FallbackReason + ")"));
+                // Encode into a staged file so a canceled or failed run leaves the
+                // previously published movie untouched.
+                legacyTemporary = output + "." + Guid.NewGuid().ToString("N") + ".mp4";
                 var encodeClock = Stopwatch.StartNew();
-                int encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, selectedCodec, output, cancellation);
+                int encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, selectedCodec, legacyTemporary, cancellation);
                 if (encodeExit != 0 && selectedCodec != "libx264")
                 {
                     Console.WriteLine("GPU encoder " + selectedCodec + " failed (exit " + encodeExit + "); falling back to libx264.");
-                    encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, "libx264", output, cancellation);
+                    TryDelete(legacyTemporary);
+                    encodeExit = RunFfmpegEncode(ffmpeg, list, fps, frameLimit, "libx264", legacyTemporary, cancellation);
                 }
                 Console.WriteLine("Encode seconds: " + encodeClock.Elapsed.TotalSeconds.ToString("F3", CultureInfo.InvariantCulture));
                 if (encodeExit != 0) return encodeExit;
 
+                PublishSingleFile(legacyTemporary, output);
+                legacyTemporary = null;
                 Console.WriteLine("wrote " + output);
                 if (keepFrames)
                     Console.WriteLine("Frames kept in " + frames);
-                else
-                {
-                    try { Directory.Delete(frames, true); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                }
             }
             }
             catch (OperationCanceledException) { Console.Error.WriteLine("Export canceled."); return 3; }
             catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
+            finally
+            {
+                if (destinationLock != null) destinationLock.Dispose();
+                TryDelete(legacyTemporary);
+                // Staged frames are removed whether the export succeeded, failed,
+                // or was canceled.
+                if (!keepFrames && !keepLegacyFrames && !String.IsNullOrEmpty(legacyFrames))
+                {
+                    try { Directory.Delete(legacyFrames, true); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
             return 0;
         }
 
@@ -635,10 +834,12 @@ namespace Znake.Replay
             bool allowLargeExport, string cancelFile, string ffmpegPath, int pipelineDepth)
         {
             string temporary = null, temporarySidecar = null;
+            RenderDestinationLock destinationLock = null;
             var totalClock = Stopwatch.StartNew();
             try
             {
                 output = ValidateOutputPath(log, output, backgroundPath);
+                destinationLock = AcquireDestination(output);
                 string sidecar = output + ".render.json";
                 string suffix = Guid.NewGuid().ToString("N");
                 temporary = output + "." + suffix + ".mp4";
@@ -768,8 +969,11 @@ namespace Znake.Replay
                         };
                         WriteRenderMetadata(temporarySidecar,metadata);
                         cancellation.ThrowIfCancellationRequested();
+                        // The publication window: the pair is renamed into place
+                        // and the journal records the phases for recovery.
+                        RenderProgress.Emit("publish",count,count,codec,totalClock.ElapsedMilliseconds);
                         var publishClock=Stopwatch.StartNew();
-                        PublishRenderPair(temporary,temporarySidecar,output,sidecar);
+                        PublishRenderPair(temporary,temporarySidecar,output,sidecar,cancellation);
                         double publishSeconds=publishClock.Elapsed.TotalSeconds;
                         metadata.PublishSeconds=publishSeconds;
                         metadata.TotalSeconds=totalClock.Elapsed.TotalSeconds;
@@ -786,7 +990,12 @@ namespace Znake.Replay
             }
             catch (OperationCanceledException) { Console.Error.WriteLine("Export canceled."); return 3; }
             catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
-            finally { TryDelete(temporary); TryDelete(temporarySidecar); }
+            finally
+            {
+                if (destinationLock != null) destinationLock.Dispose();
+                TryDelete(temporary);
+                TryDelete(temporarySidecar);
+            }
         }
 
         private static int EncodeExtinctionReplay(IEnumerable<Record> scenes, Record start, string backgroundPath,
@@ -801,9 +1010,11 @@ namespace Znake.Replay
             }
 
             string temporary = null;
+            RenderDestinationLock destinationLock = null;
             try
             {
                 output = ValidateOutputPath(null, output, backgroundPath);
+                destinationLock = AcquireDestination(output);
                 temporary = output + "." + Guid.NewGuid().ToString("N") + ".mp4";
                 var cancellation = new ExportCancellation(cancelFile);
                 cancellation.ThrowIfCancellationRequested();
@@ -834,6 +1045,7 @@ namespace Znake.Replay
             }
             finally
             {
+                if (destinationLock != null) destinationLock.Dispose();
                 TryDelete(temporary);
             }
         }
@@ -890,12 +1102,12 @@ namespace Znake.Replay
                     using (Stream input = process.StandardInput.BaseStream)
                     using (var frame = new Bitmap(background.Width, background.Height, PixelFormat.Format32bppArgb))
                     {
-                        var pixels = new byte[checked(frame.Width * frame.Height * 4)];
+                        var frameBytes = checked(frame.Width * frame.Height * 4);
                         var free = new BlockingCollection<byte[]>(depth);
                         var full = new BlockingCollection<FrameBlock>(depth);
                         try
                         {
-                            for (int index = 0; index < depth; index++) free.Add(new byte[pixels.Length]);
+                            for (int index = 0; index < depth; index++) free.Add(new byte[frameBytes]);
                             writer = new Thread(delegate()
                             {
                                 try
@@ -933,17 +1145,21 @@ namespace Znake.Replay
                                 begin=Stopwatch.GetTimestamp();
                                 hud.Paint(frame,start,scene,statsOpacity);
                                 hudTicks+=Stopwatch.GetTimestamp()-begin;
-                                begin=Stopwatch.GetTimestamp();
-                                CopyPixels(frame, pixels);
-                                copyTicks+=Stopwatch.GetTimestamp()-begin;
+                                // Copy the composed frame straight into the pipeline
+                                // buffer. A staging array plus a second copy made
+                                // the readback time under-report the real cost.
                                 byte[] buffer = TakePipelineBuffer(free,state,cancellation,ref queueWaitTicks);
-                                Buffer.BlockCopy(pixels,0,buffer,0,pixels.Length);
+                                begin=Stopwatch.GetTimestamp();
+                                CopyPixels(frame, buffer);
+                                copyTicks+=Stopwatch.GetTimestamp()-begin;
                                 FrameBlock block = new FrameBlock(buffer,copies);
+                                long queueBegin=Stopwatch.GetTimestamp();
                                 while (!full.TryAdd(block,100))
                                 {
                                     cancellation.ThrowIfCancellationRequested();
                                     if (state.WriterError != null) throw new IOException("The encoder pipe failed.",state.WriterError);
                                 }
+                                queueWaitTicks+=Stopwatch.GetTimestamp()-queueBegin;
                                 framesSubmitted += copies;
                                 long elapsed=renderClock.ElapsedMilliseconds;
                                 if(ratio!=null && (elapsed-lastReport>=250 || framesSubmitted>=expectedFrames))
@@ -979,10 +1195,10 @@ namespace Znake.Replay
                             try { full.CompleteAdding(); } catch (ObjectDisposedException) { }
                             if (writer != null)
                             {
-                                if (pipelineFailed || state.WriterError != null) TryKill(process);
+                                if (pipelineFailed || state.WriterError != null) TerminateEncoderTree(process,job);
                                 if (!writer.Join(10000))
                                 {
-                                    TryKill(process);
+                                    TerminateEncoderTree(process,job);
                                     writer.Join(2000);
                                 }
                             }
@@ -1000,7 +1216,7 @@ namespace Znake.Replay
                         canceled = !WaitForEncoderExit(process,cancellation);
                     if (canceled || pipelineFailed || state.WriterError != null)
                     {
-                        TryKill(process);
+                        TerminateEncoderTree(process,job);
                         try { process.WaitForExit(5000); } catch (Exception) { }
                     }
                     else process.WaitForExit();
@@ -1101,6 +1317,15 @@ namespace Znake.Replay
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
             catch (NotSupportedException) { }
+        }
+
+        // Stop the whole encoder tree. The started process may be a launcher
+        // shim whose real encoder is a child, so the job is terminated first
+        // and the launched process is killed only as a fallback.
+        private static void TerminateEncoderTree(Process process, EncoderJob job)
+        {
+            if (job != null) job.TryTerminate();
+            TryKill(process);
         }
 
         private static void StreamTimeline(IEnumerable<Record> scenes, double fps, double speed,
@@ -1883,9 +2108,13 @@ namespace Znake.Replay
                 color.B + (int)((255 - color.B) * amount));
         }
 
+        // Names a run recording owns. A movie export may never take one of these
+        // names in any folder: the file it replaces may be the live checkpoint,
+        // the recovery copy, the lock, the log, or the first frame.
         private static readonly string[] ReservedRunFiles = new[]
         {
-            "show.log.jsonl", "world.json", "world.previous.json", "world.lock",
+            "show.log.jsonl", "world.json", "world.previous.json", StateStore.LockFileName,
+            StateStore.RecoveryFileName,
             "progress.json", "render.json", "series.jsonl", "status.log",
             "run-info.txt", "show.first-frame.png", "replay.ps1", "run.ps1", "status.ps1",
             "background.png", "stop.signal"
@@ -1904,29 +2133,100 @@ namespace Znake.Replay
                 throw new InvalidDataException("The output directory does not exist: " + parent);
             if (outputFull.EndsWith(".render.json", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The output path cannot be a render metadata file: " + outputFull);
+            if (IsExtendedPath(outputFull))
+                throw new InvalidDataException("The output path cannot use an extended path prefix: " + outputFull);
 
+            // A reserved run artifact may not be replaced whatever folder it lives in.
+            string outputName = NormalizedName(Path.GetFileName(outputFull));
+            string sidecarName = NormalizedName(Path.GetFileName(outputFull + ".render.json"));
+            foreach (string reserved in ReservedRunFiles)
+            {
+                string reservedName = NormalizedName(reserved);
+                if (outputName == reservedName)
+                    throw new InvalidDataException("The output path is reserved by a run recording: " + outputFull);
+                if (sidecarName == reservedName)
+                    throw new InvalidDataException("The render metadata path is reserved by a run recording: " + outputFull);
+            }
+
+            // Resolve the destination through links so an alias cannot hide a
+            // protected artifact behind a different path.
+            string outputResolved = ResolveOutputPath(outputFull);
             string outputKey = PathKey(outputFull);
+            string outputResolvedKey = outputResolved == null ? "" : PathKey(outputResolved);
+            string sidecarFull = outputFull + ".render.json";
+            string sidecarResolved = ResolveOutputPath(sidecarFull);
+            string sidecarResolvedKey = sidecarResolved == null ? "" : PathKey(sidecarResolved);
+
             if (!String.IsNullOrWhiteSpace(logPath))
             {
                 string logFull = Path.GetFullPath(logPath);
-                if (outputKey == PathKey(logFull))
+                string logFinal = ResolveFinalPath(logFull);
+                string logKey = PathKey(logFull);
+                string logFinalKey = logFinal == null ? "" : PathKey(logFinal);
+                if (outputKey == logKey || outputResolvedKey == logKey || outputResolvedKey == logFinalKey)
                     throw new InvalidDataException("The output path cannot be the recording log: " + outputFull);
+                if (sidecarResolvedKey == logKey || sidecarResolvedKey == logFinalKey)
+                    throw new InvalidDataException("The render metadata path cannot be the recording log: " + sidecarFull);
                 string folder = Path.GetDirectoryName(logFull);
                 foreach (string reserved in ReservedRunFiles)
                 {
-                    if (outputKey == PathKey(Path.Combine(folder, reserved)))
+                    string candidate = Path.Combine(folder, reserved);
+                    string candidateFinal = ResolveFinalPath(candidate);
+                    string candidateKey = PathKey(candidate);
+                    string candidateFinalKey = candidateFinal == null ? "" : PathKey(candidateFinal);
+                    if (outputResolvedKey == candidateKey || outputResolvedKey == candidateFinalKey)
                         throw new InvalidDataException("The output path is reserved by the run recording: " + outputFull);
-                    if (PathKey(outputFull + ".render.json") == PathKey(Path.Combine(folder, reserved)))
+                    if (sidecarResolvedKey == candidateKey || sidecarResolvedKey == candidateFinalKey)
                         throw new InvalidDataException("The render metadata path is reserved by the run recording: " + outputFull);
                 }
             }
             if (!String.IsNullOrWhiteSpace(backgroundPath))
             {
                 string backgroundFull = Path.GetFullPath(backgroundPath);
-                if (outputKey == PathKey(backgroundFull))
+                string backgroundFinal = ResolveFinalPath(backgroundFull);
+                string backgroundKey = PathKey(backgroundFull);
+                string backgroundFinalKey = backgroundFinal == null ? "" : PathKey(backgroundFinal);
+                if (outputKey == backgroundKey || outputResolvedKey == backgroundKey || outputResolvedKey == backgroundFinalKey)
                     throw new InvalidDataException("The output path cannot be the replay background: " + outputFull);
-                if (PathKey(outputFull + ".render.json") == PathKey(backgroundFull))
+                if (sidecarResolvedKey == backgroundKey || sidecarResolvedKey == backgroundFinalKey)
                     throw new InvalidDataException("The render metadata path cannot be the replay background: " + backgroundFull);
+            }
+
+            // An existing target that is the same file as a protected artifact
+            // (a hard link, for example) would be overwritten in place.
+            if (File.Exists(outputFull))
+            {
+                string identity = FileIdentity(outputFull);
+                if (identity != null)
+                {
+                    if (!String.IsNullOrWhiteSpace(logPath) && identity == FileIdentity(Path.GetFullPath(logPath)))
+                        throw new InvalidDataException("The output path cannot be the recording log: " + outputFull);
+                    if (!String.IsNullOrWhiteSpace(backgroundPath) && identity == FileIdentity(Path.GetFullPath(backgroundPath)))
+                        throw new InvalidDataException("The output path cannot be the replay background: " + outputFull);
+                    foreach (string reserved in ReservedRunFiles)
+                    {
+                        string candidate = Path.Combine(parent, reserved);
+                        if (File.Exists(candidate) && identity == FileIdentity(candidate))
+                            throw new InvalidDataException("The output path is reserved by a run recording: " + outputFull);
+                    }
+                }
+            }
+            if (File.Exists(sidecarFull))
+            {
+                string identity = FileIdentity(sidecarFull);
+                if (identity != null)
+                {
+                    if (!String.IsNullOrWhiteSpace(logPath) && identity == FileIdentity(Path.GetFullPath(logPath)))
+                        throw new InvalidDataException("The render metadata path cannot be the recording log: " + sidecarFull);
+                    if (!String.IsNullOrWhiteSpace(backgroundPath) && identity == FileIdentity(Path.GetFullPath(backgroundPath)))
+                        throw new InvalidDataException("The render metadata path cannot be the replay background: " + sidecarFull);
+                    foreach (string reserved in ReservedRunFiles)
+                    {
+                        string candidate = Path.Combine(parent, reserved);
+                        if (File.Exists(candidate) && identity == FileIdentity(candidate))
+                            throw new InvalidDataException("The render metadata path is reserved by the run recording: " + sidecarFull);
+                    }
+                }
             }
             return outputFull;
         }
@@ -1934,7 +2234,10 @@ namespace Znake.Replay
         // Lexical canonicalization catches relative, case and trailing-dot aliases.
         private static string PathKey(string path)
         {
-            string full = Path.GetFullPath(path);
+            if (String.IsNullOrEmpty(path)) return "";
+            string full;
+            try { full = Path.GetFullPath(NormalizeFinalPath(path)); }
+            catch (Exception) { full = NormalizeFinalPath(path); }
             string root = Path.GetPathRoot(full) ?? "";
             string[] parts = full.Substring(root.Length).Split(
                 new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
@@ -1942,6 +2245,126 @@ namespace Znake.Replay
             for (int index = 0; index < parts.Length; index++)
                 parts[index] = parts[index].TrimEnd('.', ' ');
             return (root + String.Join(Path.DirectorySeparatorChar.ToString(), parts)).ToUpperInvariant();
+        }
+
+        private static string NormalizedName(string name)
+        {
+            if (name == null) return "";
+            return name.TrimEnd('.', ' ').ToUpperInvariant();
+        }
+
+        private static bool IsExtendedPath(string path)
+        {
+            return path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal);
+        }
+
+        // Resolve the destination file itself: the existing file's final path
+        // when it exists, otherwise the final path of its folder plus the name.
+        private static string ResolveOutputPath(string outputFull)
+        {
+            string existing = ResolveFinalPath(outputFull);
+            if (existing != null) return existing;
+            string parent = Path.GetDirectoryName(outputFull);
+            if (String.IsNullOrEmpty(parent)) return null;
+            string finalParent = ResolveFinalPath(parent);
+            if (finalParent == null) return null;
+            return Path.Combine(finalParent, Path.GetFileName(outputFull));
+        }
+
+        // Resolve a path to the final on-disk name so junctions, symlinks, subst
+        // drives, and short names cannot hide an alias from the output guard.
+        private static string ResolveFinalPath(string path)
+        {
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch (Exception) { return null; }
+            bool directory = Directory.Exists(full);
+            if (!directory && !File.Exists(full)) return null;
+            IntPtr handle = CreateFile(full, FileReadAttributes, FileShareAll, IntPtr.Zero, OpenExisting,
+                directory ? FileFlagBackupSemantics : 0, IntPtr.Zero);
+            if (handle == IntPtr.Zero || handle == InvalidHandleValue) return null;
+            try
+            {
+                var builder = new StringBuilder(512);
+                uint length = GetFinalPathNameByHandle(handle, builder, (uint)builder.Capacity, 0);
+                if (length == 0) return null;
+                if (length >= builder.Capacity)
+                {
+                    builder = new StringBuilder((int)length + 1);
+                    length = GetFinalPathNameByHandle(handle, builder, (uint)builder.Capacity, 0);
+                    if (length == 0) return null;
+                }
+                return builder.ToString();
+            }
+            finally { CloseHandle(handle); }
+        }
+
+        // Compare two paths after resolving the extended-path prefix the final
+        // path API returns.
+        private static bool SamePath(string left, string right)
+        {
+            return PathKey(NormalizeFinalPath(left)) == PathKey(NormalizeFinalPath(right));
+        }
+
+        private static string NormalizeFinalPath(string path)
+        {
+            string value = path ?? "";
+            if (value.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                return @"\\" + value.Substring(8);
+            if (value.StartsWith(@"\\?\", StringComparison.Ordinal)) return value.Substring(4);
+            return value;
+        }
+
+        // Identify a file by volume and index so two names for one file compare
+        // equal even when a hard link hides the second name.
+        private static string FileIdentity(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+            IntPtr handle = CreateFile(path, FileReadAttributes, FileShareAll, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+            if (handle == IntPtr.Zero || handle == InvalidHandleValue) return null;
+            try
+            {
+                var information = new ByHandleFileInformation();
+                if (!GetFileInformationByHandle(handle, out information)) return null;
+                return information.VolumeSerialNumber.ToString(CultureInfo.InvariantCulture) + ":" +
+                    information.FileIndexHigh.ToString(CultureInfo.InvariantCulture) + ":" +
+                    information.FileIndexLow.ToString(CultureInfo.InvariantCulture);
+            }
+            finally { CloseHandle(handle); }
+        }
+
+        private const uint FileReadAttributes = 0x0080;
+        private const uint FileShareAll = 0x00000007;
+        private const uint OpenExisting = 3;
+        private const uint FileFlagBackupSemantics = 0x02000000;
+        private static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr security,
+            uint creation, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(IntPtr handle, StringBuilder path, uint size, uint flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(IntPtr handle, out ByHandleFileInformation information);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ByHandleFileInformation
+        {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
         }
 
         internal static void CheckLargeExportPolicy(long frameCount, bool allowLargeExport)
@@ -1994,40 +2417,184 @@ namespace Znake.Replay
             else File.Move(temporary, output);
         }
 
-        // Publish the MP4 and its metadata as one recoverable pair. If metadata
-        // publication fails, the previous MP4 is restored and the previous
-        // metadata is left untouched.
+        // Journal file that records an interrupted publication so the next
+        // export to the same destination can restore the previous pair.
+        internal static string RenderPublishJournalPath(string output)
+        {
+            return output + ".render.commit.json";
+        }
+
+        internal static void WritePublishJournal(string path, RenderPublishJournal journal)
+        {
+            var serializer = new DataContractJsonSerializer(typeof(RenderPublishJournal));
+            string temporary = path + ".tmp";
+            TryDelete(temporary);
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    serializer.WriteObject(stream, journal);
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            finally { TryDelete(temporary); }
+        }
+
+        private static RenderPublishJournal ReadPublishJournal(string path)
+        {
+            if (!File.Exists(path)) return null;
+            var serializer = new DataContractJsonSerializer(typeof(RenderPublishJournal));
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    RenderPublishJournal journal = serializer.ReadObject(stream) as RenderPublishJournal;
+                    if (journal == null)
+                        throw new IOException("The publication journal is empty.");
+                    return journal;
+                }
+            }
+            catch (IOException) { throw; }
+            catch (Exception error)
+            {
+                throw new IOException("The publication journal at " + path +
+                    " could not be read. The previous render pair may be incomplete.", error);
+            }
+        }
+
+        // Reconcile a publication that was interrupted between its two renames.
+        // The previous pair is restored so the destination is never left with a
+        // new movie beside stale metadata.
+        internal static void RecoverInterruptedPublish(string output)
+        {
+            string path = RenderPublishJournalPath(output);
+            RenderPublishJournal journal = ReadPublishJournal(path);
+            if (journal == null) return;
+            var errors = new List<Exception>();
+            if (journal.Completed)
+            {
+                // Both renames finished; only the bookkeeping is missing.
+                TryDelete(journal.StagedMp4);
+                TryDelete(journal.StagedSidecar);
+                TryDelete(journal.BackupMp4);
+                TryDelete(journal.BackupSidecar);
+            }
+            else
+            {
+                RestorePublishedFile(journal.BackupMp4, journal.Output, journal.Mp4Pending || journal.Mp4Published, errors);
+                RestorePublishedFile(journal.BackupSidecar, journal.Sidecar, journal.SidecarPending || journal.SidecarPublished, errors);
+                TryDelete(journal.StagedMp4);
+                TryDelete(journal.StagedSidecar);
+            }
+            if (errors.Count > 0)
+                throw new IOException("Could not restore the previous render pair after an interrupted publication.",
+                    new AggregateException(errors));
+            TryDelete(journal.BackupMp4);
+            TryDelete(journal.BackupSidecar);
+            TryDelete(path);
+        }
+
+        private static void RestorePublishedFile(string backup, string target, bool renamed, List<Exception> errors)
+        {
+            if (!String.IsNullOrEmpty(backup) && File.Exists(backup))
+            {
+                try { ReplaceFile(backup, target); }
+                catch (Exception error) { errors.Add(error); }
+                return;
+            }
+            if (renamed && !String.IsNullOrEmpty(target))
+            {
+                try { if (File.Exists(target)) File.Delete(target); }
+                catch (Exception error) { errors.Add(error); }
+            }
+        }
+
+        private static void ReplaceFile(string temporary, string target)
+        {
+            if (File.Exists(target)) File.Replace(temporary, target, null);
+            else File.Move(temporary, target);
+        }
+
+        // Claim the destination and reconcile any publication that a previous
+        // export left half-finished. The claim is held until the export ends,
+        // so two exports cannot interleave their publication renames.
+        internal static RenderDestinationLock AcquireDestination(string output)
+        {
+            RenderDestinationLock destinationLock = RenderDestinationLock.Acquire(output);
+            try { RecoverInterruptedPublish(output); }
+            catch (Exception) { destinationLock.Dispose(); throw; }
+            return destinationLock;
+        }
+
+        // Publish the MP4 and its metadata as one recoverable pair. The journal
+        // is written before either rename, so a publication interrupted between
+        // the two renames is rolled back by the next export to this destination.
         internal static void PublishRenderPair(string temporaryMp4, string temporarySidecar, string output, string sidecar)
         {
+            PublishRenderPair(temporaryMp4, temporarySidecar, output, sidecar, null);
+        }
+
+        internal static void PublishRenderPair(string temporaryMp4, string temporarySidecar, string output, string sidecar,
+            ExportCancellation cancellation)
+        {
+            string journalPath = RenderPublishJournalPath(output);
             string backupMp4 = null, backupSidecar = null;
             bool mp4Published = false, sidecarPublished = false;
             string suffix = Guid.NewGuid().ToString("N");
+            var journal = new RenderPublishJournal
+            {
+                Output = output,
+                Sidecar = sidecar,
+                StagedMp4 = temporaryMp4,
+                StagedSidecar = temporarySidecar,
+                Mp4Published = false,
+                SidecarPublished = false,
+                Completed = false
+            };
             try
             {
                 if (File.Exists(output))
                 {
                     backupMp4 = output + "." + suffix + ".bak";
-                    File.Replace(temporaryMp4, output, backupMp4);
+                    journal.BackupMp4 = backupMp4;
                 }
-                else
-                {
-                    File.Move(temporaryMp4, output);
-                }
-                mp4Published = true;
-
                 if (File.Exists(sidecar))
                 {
                     backupSidecar = sidecar + "." + suffix + ".bak";
-                    File.Replace(temporarySidecar, sidecar, backupSidecar);
+                    journal.BackupSidecar = backupSidecar;
                 }
+                WritePublishJournal(journalPath, journal);
+                if (cancellation != null) cancellation.ThrowIfCancellationRequested();
+
+                // The pending flag is written before the rename: a publication
+                // killed during the rename is still recognized as a rename.
+                journal.Mp4Pending = true;
+                WritePublishJournal(journalPath, journal);
+                if (File.Exists(output))
+                    File.Replace(temporaryMp4, output, backupMp4);
                 else
-                {
+                    File.Move(temporaryMp4, output);
+                mp4Published = true;
+                journal.Mp4Published = true;
+                WritePublishJournal(journalPath, journal);
+
+                if (cancellation != null) cancellation.ThrowIfCancellationRequested();
+
+                journal.SidecarPending = true;
+                WritePublishJournal(journalPath, journal);
+                if (File.Exists(sidecar))
+                    File.Replace(temporarySidecar, sidecar, backupSidecar);
+                else
                     File.Move(temporarySidecar, sidecar);
-                }
                 sidecarPublished = true;
+                journal.SidecarPublished = true;
+                WritePublishJournal(journalPath, journal);
+
+                journal.Completed = true;
+                WritePublishJournal(journalPath, journal);
 
                 if (backupMp4 != null) { TryDelete(backupMp4); backupMp4 = null; }
                 if (backupSidecar != null) { TryDelete(backupSidecar); backupSidecar = null; }
+                TryDelete(journalPath);
             }
             catch (Exception publishError)
             {
@@ -2063,9 +2630,13 @@ namespace Znake.Replay
                 }
                 catch (Exception error) { rollbackError = error; }
                 if (rollbackError != null)
+                {
+                    // The journal is kept so the next export can restore the pair.
                     throw new IOException("Could not publish the render pair and could not restore the previous pair. Backups: " +
                         (backupMp4 ?? "none") + ", " + (backupSidecar ?? "none"),
                         new AggregateException(publishError, rollbackError));
+                }
+                TryDelete(journalPath);
                 throw;
             }
         }
